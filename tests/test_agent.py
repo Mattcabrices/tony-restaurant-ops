@@ -1,8 +1,10 @@
 """AI-first answering and cross-POS order search, with synthetic records only."""
 import asyncio
 import json
+import time
 from datetime import date, datetime, timedelta, timezone
 
+import httpx
 import pytest
 pytest.importorskip('msal', reason='Operational Windows dependencies required.')
 
@@ -335,6 +337,33 @@ async def test_probe_is_stamped_once_and_background_calls_stay_paused(db, vault)
         ai.allow_limit_probe()
         await ai.response([], [])
     assert error.value.code == 'sign_in_required' and db.get('ai_pause_reason')['at'] > old
+
+
+def signed_in(vault, db, remaining, handler):
+    vault.update(chatgpt_accounts={'sample': {'client_id': 'sample', 'access_token': 'token', 'refresh_token': 'refresh',
+        'scopes': ['chatgpt.tokens.use.direct'], 'expires_at': time.time() + remaining, 'earliest_refresh_at': int(time.time()) + 3600}})
+    db.set('active_account', 'sample')
+    return ChatGPT(vault, db, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+
+@pytest.mark.parametrize('remaining,expected,calls', [(-7200, 'new', 1), (30, 'token', 0)])
+async def test_early_refresh_hint_never_strands_an_expired_token(db, vault, remaining, expected, calls):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={'access_token': 'new', 'refresh_token': 'replacement', 'expires_in': 3600})
+    ai = signed_in(vault, db, remaining, handler)
+    assert await ai.token() == expected and len(seen) == calls
+    await ai.http.aclose()
+
+
+async def test_refused_early_refresh_keeps_sign_in(db, vault):
+    ai = signed_in(vault, db, -1, lambda request: httpx.Response(400, json={'error': 'refresh_too_early'}))
+    with pytest.raises(AIError) as error:
+        await ai.token()
+    assert error.value.status == 400 and ai.selected()['refresh_token'] == 'refresh'
+    await ai.http.aclose()
 
 
 async def test_telegram_sends_ordinary_text_to_the_agent_even_with_an_open_draft(db, vault, lookup, tmp_path):

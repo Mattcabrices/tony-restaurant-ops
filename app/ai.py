@@ -158,9 +158,9 @@ class ChatGPT:
                 if isinstance(earliest, str):
                     from .calculations import parsed
                     earliest = parsed(earliest).timestamp()
-                if earliest and time.time() < earliest:
-                    if record.get('expires_at', 0) <= time.time():
-                        raise AIError('refresh_not_yet_available')
+                # The hint only delays an early refresh. An expired token must always be
+                # refreshed, or Tony stays offline until the hint passes.
+                if earliest and time.time() < earliest and time.time() < record.get('expires_at', 0):
                     return record['access_token']
                 try:
                     tokens = await self.token_request(dict(grant_type='refresh_token', client_id=client,
