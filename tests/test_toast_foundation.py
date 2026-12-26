@@ -3,6 +3,7 @@ from datetime import date,timedelta
 import json
 import sqlite3
 import pytest
+pytest.importorskip('msal', reason='Operational Windows dependencies required.')
 
 pytestmark = pytest.mark.usefixtures('sample_restaurant')
 
