@@ -12,7 +12,7 @@ from .whole_pizzas import booked_whole_pizza_summary
 
 MAX_PAGES=40
 LOOKBACK_DAYS=7
-MAX_KNOWN_ORDERS=20
+MAX_KNOWN_ORDERS=60
 ORDER_ID=re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
 
 
@@ -52,6 +52,8 @@ def summarize_bookings(orders,day,now,closeout,*,mapping=None,group_names=None):
             if order.get('approvalStatus')=='FUTURE':issues['undated_future_order']+=1
             continue
         if due!=day:continue
+        # Walk-ins on the open day have no promised time: they are sales, not bookings.
+        if day<=business_day(now,closeout) and not order.get('promisedDate') and order.get('approvalStatus')!='FUTURE':continue
         identity=order.get('guid')
         if not isinstance(identity,str) or not identity:issues['missing_order_identity']+=1;continue
         if identity in seen:continue
@@ -77,7 +79,7 @@ def summarize_bookings(orders,day,now,closeout,*,mapping=None,group_names=None):
             'mapping_version':pizzas['mapping_version'],'split_reconciliation':pizzas['reconciliation']}
 
 
-async def booked_order_report(toast,day,closeout=4,*,now=None,known_ids=(),index=None):
+async def booked_order_report(toast,day,closeout=4,*,now=None,known_ids=(),index=None,collect=None):
     now=now or datetime.now(timezone.utc)
     day=date.fromisoformat(day) if isinstance(day,str) else day
     today=business_day(now,closeout)
@@ -87,15 +89,16 @@ async def booked_order_report(toast,day,closeout=4,*,now=None,known_ids=(),index
     known_ids=sorted(set(v for v in known_ids if isinstance(v,str) and ORDER_ID.fullmatch(v)))
     key='booked-orders-v2:'+day.isoformat()+':'+str(len(known_ids))+':'+','.join(known_ids[:MAX_KNOWN_ORDERS])
     cached=getattr(toast,'cache',{}).get(key)
-    if cached and time.time()-cached[0]<120:return cached[1]
+    if cached and collect is None and time.time()-cached[0]<120:return cached[1]
     start=now-timedelta(days=LOOKBACK_DAYS)
     found={};complete={'business_date':False,'recent_modified':False};issues=Counter();pages=0
     names={};known_reads=0
     if len(known_ids)>MAX_KNOWN_ORDERS:issues['known_bookings_truncated']+=1
     try:
         async with asyncio.timeout(90):
-            try:names=menu_names(await toast.get('/menus/v2/menus',ttl=3600))
-            except (ProviderError,ValueError,TypeError):names={}
+            if collect is None:
+                try:names=menu_names(await toast.get('/menus/v2/menus',ttl=3600))
+                except (ProviderError,ValueError,TypeError):names={}
             queries=[('business_date',{'businessDate':day.strftime('%Y%m%d')}),
                      ('recent_modified',{'startDate':start.isoformat(timespec='milliseconds'),
                                          'endDate':now.isoformat(timespec='milliseconds')})]
@@ -144,6 +147,9 @@ async def booked_order_report(toast,day,closeout=4,*,now=None,known_ids=(),index
     except (ProviderError,TimeoutError,ValueError,TypeError,KeyError):
         issues['retrieval_interrupted']+=1
     if not all(complete.values()):issues['retrieval_incomplete']+=1
+    if collect is not None:
+        collect.extend(found.values())
+        return {'scan_complete':all(complete.values()),'issues':dict(issues)}
     if not names:issues['menu_classification_unavailable']+=1
     try:result=summarize_bookings(list(found.values()),day,now,closeout,group_names=names)
     except (ValueError,KeyError,TypeError,OSError):

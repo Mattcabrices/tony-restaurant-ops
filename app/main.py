@@ -62,7 +62,18 @@ def check_password(password, stored):
 def scheduler_delay(now):
     target = datetime.combine(now.astimezone(ET).date(), walltime(9), ET)
     remaining = (target - now.astimezone(ET)).total_seconds()
-    return min(300, remaining) if remaining > 0 else 300
+    # Short sleeps: after the laptop wakes, the briefing is due within a minute.
+    return min(60, remaining) if remaining > 0 else 60
+
+
+async def supervise(name, factory, stopping, wait=30):
+    """Restart a background worker that dies unexpectedly; one bad read must not end it for good."""
+    while not stopping():
+        try:
+            return await factory()
+        except Exception as error:
+            logger.warning(json.dumps({'event': 'worker_restarting', 'worker': name, 'type': type(error).__name__}))
+        await asyncio.sleep(wait)
 
 
 class Login(BaseModel):
@@ -185,15 +196,20 @@ def create_app(directory=None, vault=None, background=True):
     attempts = []
 
     async def scheduler():
+        next_health = next_briefing_try = datetime.min.replace(tzinfo=ET)
         while not app.state.stopping:
             now = datetime.now(ET)
+            if now < next_health and now < next_briefing_try:
+                await asyncio.sleep(scheduler_delay(now))
+                continue
             db.set('scheduler', {'last_check': utcnow(), 'status': 'Running'})
+            next_health = now + timedelta(minutes=5)
             try:
                 health = inspect_source_health(db, {t.get_name(): 'Stopped' if t.done() else 'Running' for t in app.state.background_tasks})
                 ledger.reconcile(health['findings'], health['healthy_keys'])
             except Exception as error:
                 logger.warning('Local source health check unavailable: %s', type(error).__name__)
-            if now.hour >= 9:
+            if now.hour >= 9 and now >= next_briefing_try:
                 try:
                     report = await ops.briefing()
                     if app.state.stopping: break
@@ -201,6 +217,7 @@ def create_app(directory=None, vault=None, background=True):
                         await deliver_briefing(ops, telegram)
                     db.set('scheduler', {'last_check': utcnow(), 'status': 'Ready', 'next': '09:00 America/New_York; catches up after restart'})
                 except Exception as e:
+                    next_briefing_try = now + timedelta(minutes=5)
                     # Only exception class, never upstream response bodies/URLs/tokens.
                     logger.warning(json.dumps({'event': 'briefing_unavailable', 'type': type(e).__name__}))
                     db.set('scheduler', {'last_check': utcnow(), 'status': 'Retrying unavailable briefing in 5 minutes'})
@@ -208,13 +225,16 @@ def create_app(directory=None, vault=None, background=True):
 
     @asynccontextmanager
     async def lifespan(app):
-        tasks = [asyncio.create_task(scheduler(),name='scheduler'), asyncio.create_task(telegram.run(),name='telegram')] if background else []
+        stopping = lambda: app.state.stopping
+        def worker(name, factory):
+            return asyncio.create_task(supervise(name, factory, stopping), name=name)
+        tasks = [worker('scheduler', scheduler), worker('telegram', telegram.run)] if background else []
         if background and task_worker and os.getenv('TONY_TASK_WORKER_DISABLED') != '1':
-            tasks.append(asyncio.create_task(task_worker.run(), name='approved_tasks'))
+            tasks.append(worker('approved_tasks', task_worker.run))
         if background and db.get('weekly_sources_config', {}).get('enabled'):
-            tasks.append(asyncio.create_task(weekly_sources.run(), name='weekly_sources'))
+            tasks.append(worker('weekly_sources', weekly_sources.run))
         if background and corner and corner.config()['enabled']:
-            tasks.append(asyncio.create_task(corner.scheduled_loop(vault, ops.settings, ai), name='corner'))
+            tasks.append(worker('corner', lambda: corner.scheduled_loop(vault, ops.settings, ai, history=ops.toast_explorer.history)))
         app.state.background_tasks=tasks
         yield
         app.state.stopping=True

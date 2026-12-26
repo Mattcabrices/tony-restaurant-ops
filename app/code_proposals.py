@@ -27,7 +27,8 @@ PROTECTED = {'app/code_proposals.py', 'app/telegram.py', 'app/storage.py',
              'app/booked_orders.py','app/whole_pizzas.py','app/providers.py','app/restaurant_profile.py',
              'app/booking_index.py','app/business_lookup.py','app/sales_breakdown.py','app/order_search.py',
              'app/operator_contracts.py','app/operator_service.py','app/operator_forecast.py',
-             'app/operator_api.py','app/receipt_lookup.py'}
+             'app/operator_api.py','app/receipt_lookup.py','app/toast_query.py',
+             'app/toast_query_contracts.py','app/toast_projection.py','app/toast_history.py','app/toast_evaluation.py'}
 MAX_FILES = 8
 MAX_DIFF = 14000
 

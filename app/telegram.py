@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 import time
 import hashlib
 from .code_proposals import CodeProposals
@@ -6,6 +8,16 @@ from .storage import utcnow
 from .briefing_format import telegram_briefing
 
 import httpx
+
+from .providers import ProviderError
+
+logger = logging.getLogger('tonyops')
+RETRY_WAITS = (5, 15, 30)
+UPDATE_ATTEMPTS = 4
+
+
+class NotDelivered(RuntimeError):
+    """Telegram certainly did not accept the message, so sending again cannot duplicate it."""
 
 
 def allowed(message, config):
@@ -51,15 +63,26 @@ class Telegram:
             raise RuntimeError('Telegram not configured')
         # Never log request URLs: Telegram embeds its credential in the URL.
         for attempt in range(3):
-            response = await self.http.post(f'https://api.telegram.org/bot{token}/{method}', json=payload)
-            value = response.json()
-            if response.status_code == 429 and attempt < 2:
-                await asyncio.sleep(min(30, value.get('parameters', {}).get('retry_after', 2)))
-                continue
+            try:
+                response = await self.http.post(f'https://api.telegram.org/bot{token}/{method}', json=payload)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                raise NotDelivered('Telegram could not be reached.') from None
+            try:
+                value = response.json()
+            except ValueError:
+                value = {}
+            if not isinstance(value, dict):
+                value = {}
+            if response.status_code == 429:
+                if attempt < 2:
+                    await asyncio.sleep(min(30, (value.get('parameters') or {}).get('retry_after', 2)))
+                    continue
+                raise NotDelivered('Telegram rate limit')
+            if 400 <= response.status_code < 500:
+                raise NotDelivered('Telegram request failed; check token, chat permissions, and polling conflict.')
             if response.status_code != 200 or not value.get('ok'):
-                raise RuntimeError('Telegram request failed; check token, chat permissions, and polling conflict.')
+                raise RuntimeError('Telegram server error; the outcome is unknown.')
             return value['result']
-        raise RuntimeError('Telegram rate limit')
 
     async def send(self, text, delivery_id=None):
         cfg = self.config()
@@ -86,9 +109,30 @@ class Telegram:
                     state.update(sent_chunks=index+1,status='confirmed',at=utcnow(),message_id=result.get('message_id'))
                     if key: self.db.set(key,state)
                 self.db.set('telegram_delivery', {'status':'Delivered','at':utcnow(),'delivery_id':delivery_id,'chunks':state.get('sent_chunks',0)})
+            except NotDelivered:
+                # Chunks already confirmed stay confirmed; the rest may be sent again.
+                state = {**state, 'status':'not_delivered', 'at':utcnow()}
+                if key: self.db.set(key, state)
+                self.db.set('telegram_delivery', {'status':'Not delivered; will retry','at':utcnow(),'delivery_id':delivery_id})
+                raise
             except Exception:
                 self.db.set('telegram_delivery', {'status':'Failed or uncertain; inspect chat before manual retry','at':utcnow(),'delivery_id':delivery_id})
                 raise
+
+    async def send_retrying(self, text, delivery_id):
+        """For a reply that is never stored: retry here, because a later pass cannot rebuild it."""
+        for wait in (*RETRY_WAITS, None):
+            try:
+                return await self.send(text, delivery_id)
+            except NotDelivered:
+                if wait is None:
+                    raise
+                await asyncio.sleep(wait)
+
+    async def lost_reply(self, key):
+        """A private reply is never stored, so when it did not arrive the owner must hear that."""
+        if (self.db.get('delivery:' + key) or {}).get('status') != 'confirmed':
+            await self.send_retrying("I couldn't deliver my reply to your last private request. Please send it again.", key + ':lost')
 
     def status_text(self):
         from .scheduling import schedule_status
@@ -113,12 +157,13 @@ class Telegram:
         writeups = getattr(self.ops,'writeups',None)
         if writeups and writeups.handles(text,'telegram'):
             if self.db.get(key) is not None:
+                await self.lost_reply(key)
                 return
             # Only a marker is persisted in Telegram metadata. Personnel notes
             # and PDFs use the separate encrypted workspace, never chat history.
             result = await writeups.handle(text,'telegram')
             self.db.set(key,{'private_writeup':True})
-            await self.send(result['text'],key)
+            await self.send_retrying(result['text'],key)
             if result.get('writeup_pdf'):
                 await self.send_writeup(result['writeup_pdf'])
             return
@@ -126,13 +171,15 @@ class Telegram:
             # Persist only a delivery marker, never a query or guest reply.
             # Failed/uncertain delivery requires a fresh owner request.
             if self.db.get(key) is not None:
+                await self.lost_reply(key)
                 return
             reply = (await self.ops.chat(text, 'telegram'))['text']
             self.db.set(key, {'sensitive_guest_lookup': True})
-            await self.send(reply, key)
+            await self.send_retrying(reply, key)
             return
         if text.split()[0] in {'/exceptions', '/source_health'}:
-            if allowed(message, self.config()):
+            reply = self.db.get(key)
+            if reply is None:
                 if text.split()[0] == '/source_health':
                     from .source_health import inspect
                     health = inspect(self.db)
@@ -142,7 +189,8 @@ class Telegram:
                     records = ledger.listing()['items'] if ledger else []
                     reply = 'Open exceptions:\n'+('\n'.join(r['severity']+' | '+r['status']+' | '+r['title'] for r in records[:15]) or 'None recorded.')
                     reply += '\nReview/acknowledge in the dashboard Exceptions page. No external actions.'
-                await self.send(reply)
+                self.db.set(key, reply)
+            await self.send(reply, key)
             return
         if text.split()[0] in {'/shift', '/followups', '/followup', '/followup_done'}:
             reply = self.db.get(key)
@@ -295,6 +343,7 @@ class Telegram:
             return
         reply = self.db.get(key)
         if isinstance(reply,dict) and (reply.get('sensitive_guest_lookup') or reply.get('private_writeup')):
+            await self.lost_reply(key)
             return  # A private semantic-routed reply is never cached/replayed.
         if reply is None:
             if text.split()[0] in ['/start', '/help']:
@@ -306,18 +355,21 @@ class Telegram:
             elif text == '/sales':
                 from .operations import factual
                 reply = factual(await self.ops.report(), self.db.memories())
+                # Follow-up questions need to know what the manager was just shown.
+                self.db.message('telegram', 'user', text)
+                self.db.message('telegram', 'assistant', reply)
             else:
                 question = {'/sales': 'How are sales looking today?', '/catchup': 'Anything I missed today?'}.get(text, text)
                 result = await self.ops.chat(question, 'telegram')
                 reply = result['text']
                 if result.get('writeup_pdf') and not result.get('sensitive'):
                     self.db.set(key, reply)
-                    await self.send(reply, key)
+                    await self.send_retrying(reply, key)
                     await self.send_writeup(result['writeup_pdf'])
                     return
                 if result.get('sensitive'):
                     self.db.set(key,{'private_writeup':True} if result.get('writeup_private') else {'sensitive_guest_lookup':True})
-                    await self.send(reply,key)
+                    await self.send_retrying(reply,key)
                     if result.get('writeup_pdf'):
                         await self.send_writeup(result['writeup_pdf'])
                     return
@@ -340,15 +392,45 @@ class Telegram:
         if response.status_code!=200 or not response.json().get('ok'):
             raise RuntimeError('Private draft delivery was not confirmed. Review Telegram before requesting the PDF again.')
 
+    async def process(self, update):
+        """Handle one message. False means: not delivered, keep it and try again shortly.
+
+        A message must never hold the queue, or every later question goes unanswered.
+        """
+        key = 'telegram_reply:' + str(update['update_id'])
+        try:
+            await self.handle(update)
+            return True
+        except NotDelivered:
+            return False
+        except Exception as error:
+            logger.warning(json.dumps({'event': 'telegram_message_failed', 'type': type(error).__name__}))
+            if not allowed(update.get('message', {}), self.config()):
+                return True
+            if (self.db.get('delivery:' + key) or {}).get('status') == 'uncertain':
+                problem = 'My last reply may not have reached you. If it is missing, send the question again.'
+            elif isinstance(error, ProviderError):
+                problem = f"I couldn't get that: {str(error)[:300]} Please try again in a few minutes."
+            else:
+                problem = f'Something broke on my side with that message ({type(error).__name__}). It is logged. Please send it again.'
+        try:
+            await self.send_retrying(problem, key + ':problem')
+        except NotDelivered:
+            return False  # run() allows a few more attempts, then moves on.
+        except Exception as error:
+            logger.warning(json.dumps({'event': 'telegram_notice_failed', 'type': type(error).__name__}))
+        return True
+
     async def run(self):
+        failures = {}
         while not self.closing:
-            self.db.set('telegram_heartbeat', utcnow())
-            cfg = self.config()
-            if not cfg.get('enabled') or not all(cfg.get(k) for k in ['bot_token', 'user_id', 'chat_id']):
-                self.status = 'Disabled'
-                await asyncio.sleep(10)
-                continue
             try:
+                self.db.set('telegram_heartbeat', utcnow())
+                cfg = self.config()
+                if not cfg.get('enabled') or not all(cfg.get(k) for k in ['bot_token', 'user_id', 'chat_id']):
+                    self.status = 'Disabled'
+                    await asyncio.sleep(10)
+                    continue
                 updates = await self.call('getUpdates', {'offset': self.db.get('telegram_offset', 0), 'timeout': 25, 'allowed_updates': ['message']})
                 self.status = 'Connected'
                 for update in updates:
@@ -358,14 +440,21 @@ class Telegram:
                         await asyncio.sleep(max(0, 2-(time.monotonic()-self.last_message)))
                     self.inflight.clear()
                     try:
-                        await self.handle(update)
+                        done = await self.process(update)
                     finally:
                         self.inflight.set()
+                    if not done:
+                        failures[update['update_id']] = failures.get(update['update_id'], 0) + 1
+                        if failures[update['update_id']] < UPDATE_ATTEMPTS:
+                            raise NotDelivered('Reply kept for another attempt.')
+                        logger.warning(json.dumps({'event': 'telegram_reply_dropped'}))
+                    failures.clear()
                     self.last_message = time.monotonic()
                     self.db.set('telegram_offset', update['update_id'] + 1)
                     self.db.execute("DELETE FROM meta WHERE key LIKE 'telegram_reply:%' AND key != ?", ('telegram_reply:' + str(update['update_id']),))
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as error:
+                logger.warning(json.dumps({'event': 'telegram_unavailable', 'type': type(error).__name__}))
                 self.status = 'Unavailable — check diagnostics/configuration'
                 await asyncio.sleep(15)

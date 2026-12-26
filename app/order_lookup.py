@@ -20,18 +20,21 @@ from pathlib import Path
 
 import httpx
 
+from .booked_orders import booked_order_report
 from .calculations import ET, bounds, business_day, parsed
 from .clover import CloverError
-from .clover_history import pizza_size
+from .item_names import matches, pizza_size
 from .pizza_splits import reconcile_pizza_splits
 from .providers import ProviderError
 from .restaurant_profile import profile
+from .toast_projection import tip_facts
 from .whole_pizzas import EXCLUDED, PREFIX, load_mapping
 
 SETTLE_DAYS = 4                   # Recent days are re-read: edits, refunds, tips.
 MAX_DAYS = 800
 OUTPUT_CHARS = 26000
-CACHE_VERSION = 1
+CACHE_VERSION = {'Toast': 2, 'Clover': 1}  # Separate: Clover days cannot be cheaply read again.
+PREORDER_DAYS = 14
 LIVE = ('ok', 'scheduled', 'needs approval')
 UBER = re.compile(r'^UE-(.+?)[0-9A-F]{5}(?=\s|$)')  # Uber Eats prefixes names and appends a code: UE-Sample12ABC S.
 
@@ -148,6 +151,13 @@ def modifiers(line, depth=0):
     return [m for m in found if m][:25]
 
 
+def money_facts(check):
+    """Refund and tip totals only: no tender, card or payment identity."""
+    refunded = sum((decimal((p.get('refund') or {}).get('refundAmount')) or Decimal(0) for p in check.get('payments') or [] if isinstance(p, dict)), Decimal(0))
+    tips = tip_facts(check, None)['tips']
+    return {**({'refunded': cents(refunded)} if refunded else {}), **({'tip': cents(tips)} if tips else {})}
+
+
 def project_toast(order, mapping):
     """One order, without payment, address or device data."""
     order, _ = reconcile_pizza_splits(order, mapping)
@@ -179,7 +189,7 @@ def project_toast(order, mapping):
                        'name': guest_name(person),
                        'phone': str(person.get('phone') or '')[:20], 'email': str(person.get('email') or '')[:100],
                        'tab': str(check.get('tabName') or '')[:80], 'subtotal': cents(check.get('amount')), 'total': cents(check.get('totalAmount')),
-                       'paid': check.get('paymentStatus'), 'voided': bool(check.get('voided')), 'items': lines,
+                       'paid': check.get('paymentStatus'), 'voided': bool(check.get('voided')), 'items': lines, **money_facts(check),
                        'pizzas': {k: quantity(v) for k, v in pizzas.items()}, 'unsure_pizzas': unsure})
     approval = order.get('approvalStatus')
     status = ('voided' if order.get('voided') else 'deleted' if order.get('deleted') or order.get('excessFood') else 'test' if order.get('createdInTestMode')
@@ -242,16 +252,22 @@ class OrderCache:
         return sqlite3.connect(self.path, timeout=20)
 
     def get(self, pos, day, version=''):
-        with closing(self.connect()) as c:
-            row = c.execute('SELECT fetched,orders FROM day_orders WHERE pos=? AND day=? AND version=?',
-                            (pos, day.isoformat(), f'{CACHE_VERSION}:{version}')).fetchone()
+        try:
+            with closing(self.connect()) as c:
+                row = c.execute('SELECT fetched,orders FROM day_orders WHERE pos=? AND day=? AND version=?',
+                                (pos, day.isoformat(), f'{CACHE_VERSION[pos]}:{version}')).fetchone()
+        except sqlite3.OperationalError:
+            return None  # A busy cache only costs a fresh read.
         return (row[0], json.loads(gzip.decompress(row[1]))) if row else None
 
     def put(self, pos, day, orders, version=''):
         blob = gzip.compress(json.dumps(orders, separators=(',', ':')).encode(), 6)
-        with closing(self.connect()) as c, c:
-            c.execute('INSERT OR REPLACE INTO day_orders VALUES(?,?,?,?,?)',
-                      (pos, day.isoformat(), f'{CACHE_VERSION}:{version}', datetime.now(timezone.utc).isoformat(), blob))
+        try:
+            with closing(self.connect()) as c, c:
+                c.execute('INSERT OR REPLACE INTO day_orders VALUES(?,?,?,?,?)',
+                          (pos, day.isoformat(), f'{CACHE_VERSION[pos]}:{version}', datetime.now(timezone.utc).isoformat(), blob))
+        except sqlite3.OperationalError:
+            pass  # Saved on the next read instead.
 
     def people(self):
         with closing(self.connect()) as c:
@@ -268,6 +284,7 @@ class OrderLookup:
         self.lock = asyncio.Lock()
         self.labels = {}
         self.staff = {}
+        self.scan_time, self.scan_problems, self.closeout = None, set(), 4
 
     async def _channel(self, guid):
         if guid and guid not in self.labels:
@@ -290,18 +307,21 @@ class OrderLookup:
         # A changed menu mapping must not reuse counts made under the old one.
         mapping, version = pizza_mapping()
         saved = self.cache.get('Toast', day, version)
-        if saved and parsed(saved[0]).astimezone(ET).date() >= day + timedelta(days=SETTLE_DAYS):
-            return saved[1]
+        if saved:
+            read = parsed(saved[0]).astimezone(ET).date()
+            pickups = [o['promised'][:10] for o in saved[1] if o.get('promised')]
+            # A preorder can still change until its pickup day has passed.
+            if read >= day + timedelta(days=SETTLE_DAYS) and (not pickups or read.isoformat() > max(pickups) or read >= today):
+                return saved[1]
         mapping = mapping or {'items': {}, 'groups': {}}
-        raw = await self.toast.orders(day)
-        if day > today and self.booking_index:
-            seen = {o.get('guid') for o in raw}
-            for identity in self.booking_index.ids(day)[:20]:
-                if identity not in seen:
-                    try:
-                        raw = raw + [await self.toast.get('/orders/v2/orders/' + identity, ttl=300)]
-                    except ProviderError:
-                        continue
+        if day > today:
+            # Preorders sit under the day they were placed, so a coming day needs the bookings scan.
+            raw, now = [], self.scan_time or datetime.now(timezone.utc)
+            scan = await booked_order_report(self.toast, day, self.closeout, now=now, index=self.booking_index, collect=raw)
+            if not scan['scan_complete'] or scan['issues']:
+                self.scan_problems.add(f'{day}: not every booking could be checked, so there may be more.')
+        else:
+            raw = await self.toast.orders(day)
         orders = [project_toast(o, mapping) for o in raw if isinstance(o, dict)]
         for order in orders:
             if day > today or not order['date']:
@@ -387,7 +407,7 @@ class OrderLookup:
                 orders.extend(batch)
                 if not batch and day <= today:
                     missing.append(day.isoformat())
-            except (ProviderError, CloverError, TimeoutError, ValueError, KeyError, TypeError) as error:
+            except (ProviderError, CloverError, TimeoutError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
                 missing.append(day.isoformat())
                 problems.add(str(error)[:160] or 'Time limit reached; ask again to continue from the days already saved.')
             day -= timedelta(days=1)
@@ -400,40 +420,59 @@ class OrderLookup:
         if (end - start).days >= MAX_DAYS or end > today + timedelta(days=366):
             raise ValueError(f'Use up to {MAX_DAYS} days, no more than a year ahead.')
         person = str(args.get('person') or '').strip()[:100]
-        nearby = []
+        nearby, limit = [], time.monotonic() + seconds + 45  # The extra scans share one allowance.
         async with self.lock:
+            self.scan_time, self.scan_problems, self.closeout = now, set(), closeout
             orders, missing, problems = await self.load(start, end, today, seconds)
+            orders = self._once(orders)
             found = self._filter(orders, args, person)
+            picked_up, unread = await self._preorders(orders, start, end, today, args, person, limit)
+            problems = [*problems, *sorted(self.scan_problems), *unread]
             # A single-date miss is usually the neighbouring day or a spelling.
             if person and not any(f['match'] == 'exact' for f in found) and (end - start).days <= 2:
                 for low, high in ((start - timedelta(days=3), start - timedelta(days=1)), (end + timedelta(days=1), min(today, end + timedelta(days=3)))):
                     if low <= high:
-                        more, _, _ = await self.load(low, high, today, 45)
-                        nearby += self._filter(more, args, person)
-            used = found + nearby
+                        more, _, _ = await self.load(low, high, today, min(45, limit - time.monotonic()))
+                        shown = {f['order']['id'] for f in picked_up}
+                        nearby += [f for f in self._filter(more, args, person) if f['order']['id'] not in shown]
+            used = found + nearby + picked_up
             for guid in {f['order']['channel'] for f in used if f['order']['pos'] == 'Toast'}:
                 await self._channel(guid)
             servers = await self._servers() if any(f['order'].get('server') for f in used) else {}
         first = toast_start()
         result = {'source': 'Toast orders' if start >= first else 'Clover orders' if end < first else f'Clover orders (before {first}) and Toast orders',
                   'start': start.isoformat(), 'end': end.isoformat(), 'retrieved_at': now.astimezone(ET).strftime('%Y-%m-%d %H:%M'),
-                  'orders_scanned': len(orders), 'complete': not missing, 'dates_without_data': missing[:40], 'problems': problems,
+                  'orders_scanned': len(orders), 'complete': not (missing or self.scan_problems or unread), 'dates_without_data': missing[:40], 'problems': problems,
                   'today_is_partial': start <= today <= end,
-                  'notes': ['total includes tax and excludes voluntary tips; Clover total is the order total. Voided, rejected, refunded or unpaid orders are marked by status and not counted.',
+                  'notes': ['total includes tax and excludes voluntary tips; Clover total is the order total. Voided, rejected or unpaid orders are marked by status and not counted. An order marked (has a refund) IS counted at its original total; subtract refunded if asked for money kept.',
                             'whole_pizzas excludes slices, calzones, packages and modifiers. A maybe_pizza item could not be identified by the menu map.',
                             'Matches use guest name, tab name, delivery recipient or order title; one name can be different people.']}
         rank = {'person': 'orders', 'person_by_pizzas': 'whole_pizzas', 'person_by_spend': 'total_dollars'}.get(args.get('group_by'))
         if rank:
             result['summary'] = self._summary(found)
             result['people'] = self._people(found, 60, rank)
+            result['people_total'] = len(self._people(found, 10 ** 6, rank))
             result['people_ranked_by'] = rank
+            if picked_up:
+                result['preorders_summary'] = self._summary(picked_up)
+                result['preorders_for_these_dates'] = [self._row(f, servers) for f in picked_up]
+                result['notes'].append('preorders_for_these_dates were placed on an EARLIER day for pickup in the requested dates; they are not in people or summary. Mention them.')
             result['notes'].append('Generic tabs (Here, To Go, table numbers) and catering/event tabs can appear as people; a name without contact details may be several guests.')
         else:
             exact = [f for f in found if f['match'] != 'similar']
             similar = [f for f in found if f['match'] == 'similar']
             result['summary'] = self._summary(exact)
             result['by_person'] = self._people(exact, 25) if len(exact) > 1 else []
+            everyone = len(self._people(exact, 10 ** 6)) if len(exact) > 25 else 0
+            if everyone > 25:
+                result['by_person_omitted'] = everyone - 25
+            if len(exact) > 1:
+                result['summary'].update(self._when(exact))
             result['orders'] = [self._row(f, servers) for f in exact]
+            if picked_up:
+                result['preorders_for_these_dates'] = [self._row(f, servers) for f in picked_up]
+                result['preorders_summary'] = self._summary(picked_up)
+                result['notes'].append('preorders_for_these_dates were placed on an EARLIER day for pickup or delivery in the requested dates. Include them for what someone picked up or had made then; their sales belong to the day they were placed, so they are not in summary.')
             if similar:
                 result['similar_name_orders'] = [self._row(f, servers) for f in similar]
             if nearby:
@@ -443,14 +482,53 @@ class OrderLookup:
             self._hide_contacts(result)
         if end >= first and pizza_mapping()[0] is None:
             result['notes'].append('No whole-pizza menu mapping is configured, so Toast whole-pizza counts are unknown, not zero. Count from item names only as an estimate.')
-            for row in [result['summary'], *result.get('by_person', []), *result.get('people', [])]:
+            for row in [result['summary'], *([result['preorders_summary']] if result.get('preorders_summary') else []), *result.get('by_person', []), *result.get('people', [])]:
                 row['whole_pizzas'], row['pizzas_by_size'] = None, None
+        result['notes'] = result.pop('notes')  # Last: totals matter more if this text is ever cut short.
         return self._fit(result)
+
+    @staticmethod
+    def _once(orders):
+        """One row per order: a booking can appear under both its placed and its pickup day."""
+        return list({(o['pos'], o['id'] or id(o)): o for o in reversed(orders)}.values())[::-1]
+
+    async def _preorders(self, orders, start, end, today, args, person, limit):
+        """Orders placed up to two weeks earlier for pickup in these dates (only for a narrow question)."""
+        narrow = person or str(args.get('order_number') or '').strip('#0 ') or float(args.get('min_total') or 0)
+        if not narrow or end < toast_start() or (end - start).days > 7 or start > today:
+            return [], []
+        first, last = max(toast_start(), start - timedelta(days=PREORDER_DAYS)), start - timedelta(days=1)
+        if first > last:
+            return [], []
+        earlier, _, failed = await self.load(first, last, today, min(45, limit - time.monotonic()))
+        have = {o['id'] for o in orders}
+        due = [o for o in self._once(earlier) if o.get('promised') and start <= self._due(o['promised']) <= end and o['id'] not in have]
+        note = ['Some earlier days could not be checked for preorders due in these dates.'] if failed else []
+        return self._filter(due, args, person), note
+
+    def _due(self, promised):
+        """A 12:20 AM pickup belongs to the night before, like every other sale."""
+        return (datetime.strptime(promised, '%Y-%m-%d %H:%M') - timedelta(hours=self.closeout)).date()
+
+    @staticmethod
+    def _when(found):
+        """Totals by day and hour for every match, kept even when long order lists are trimmed."""
+        live = [f for f in found if f['order']['status'] in LIVE]
+        days, hours = defaultdict(lambda: [0, Decimal(0)]), defaultdict(int)
+        for f in live:
+            days[f['order']['date']][0] += 1
+            days[f['order']['date']][1] += sum((decimal(c['total']) or Decimal(0) for c in f['checks'] if not c['voided']), Decimal(0))
+            if f['order']['opened']:
+                hours[f['order']['opened'][11:13]] += 1
+        times = sorted(f['order']['opened'] for f in live if f['order']['opened'])
+        rows = [{'date': d, 'orders': n, 'total': cents(t)} for d, (n, t) in sorted(days.items(), key=lambda x: str(x[0]))]
+        return {'by_day': rows[-62:], **({'by_day_omitted': len(rows) - 62} if len(rows) > 62 else {}), 'orders_by_hour': dict(sorted(hours.items())),
+                **({'first': times[0], 'last': times[-1]} if times else {})}
 
     @staticmethod
     def _hide_contacts(result):
         """Contacts still match searches locally; by default they never reach the AI."""
-        for key in ('orders', 'similar_name_orders', 'nearby_dates_orders'):
+        for key in ('orders', 'preorders_for_these_dates', 'similar_name_orders', 'nearby_dates_orders'):
             for row in result.get(key, []):
                 for check in row['checks']:
                     check.pop('phone', None)
@@ -470,7 +548,8 @@ class OrderLookup:
         number = '' if number == '0' else number
 
         def has_item(check):
-            return any(all(any(w.startswith(t) or (len(t) > 3 and t.endswith('s') and w == t[:-1]) for w in words(line['item'])) for t in item)
+            return any(matches(args['item'], line['item'], whole_pizza=bool(line.get('whole_pizza')))
+                       or all(any(w.startswith(t) or (len(t) > 3 and t.endswith('s') and w == t[:-1]) for w in words(line['item'])) for t in item)
                        for line in check['items'] if not line.get('voided'))
 
         found = []
@@ -489,8 +568,9 @@ class OrderLookup:
                     continue
                 if item and not has_item(check):
                     continue
-                total = decimal(check['total'])
-                if (low or high) and (total is None or total < low or (high and total > high)):
+                # A split bill matches on one check or on the whole order.
+                amounts = [decimal(check['total']), sum((decimal(c['total']) or Decimal(0) for c in order['checks'] if not c['voided']), Decimal(0))]
+                if (low or high) and not any(a is not None and a >= low and not (high and a > high) for a in amounts):
                     continue
                 checks.append(check)
                 if person:
@@ -548,6 +628,10 @@ class OrderLookup:
         for key in ('promised', 'recipient', 'guests', 'order_source'):
             if order.get(key):
                 row[key] = order[key]
+        if order['pos'] == 'Clover' and order['status'] == 'unpaid':
+            row['status'] = 'unpaid or partly refunded'
+        if any(c.get('refunded') for c in found['checks']):
+            row['status'] += ' (has a refund)'
         if order.get('server') in servers:
             row['server'] = servers[order['server']]
         if len(found['checks']) < len(order['checks']):
@@ -559,7 +643,7 @@ class OrderLookup:
         """Drop whole rows, never cut JSON mid-record, and say what was left out."""
         def large():
             return len(json.dumps(result)) > OUTPUT_CHARS
-        lists = [k for k in ('nearby_dates_orders', 'similar_name_orders', 'orders') if result.get(k)]
+        lists = [k for k in ('nearby_dates_orders', 'similar_name_orders', 'preorders_for_these_dates', 'orders') if result.get(k)]
         if large() and lists:
             for key in lists:
                 for row in result[key]:
@@ -572,5 +656,7 @@ class OrderLookup:
             while len(result.get(key) or []) > 3 and large():
                 del result[key][-max(1, len(result[key]) // 10):]
             if total != len(result.get(key) or []):
-                result[key + '_omitted'] = total - len(result[key])
+                result[key + '_omitted'] = result.get(key + '_omitted', 0) + total - len(result[key])
+        if result.get('people_total', 0) > len(result.get('people') or []):
+            result['people_omitted'] = result['people_total'] - len(result['people'])
         return result

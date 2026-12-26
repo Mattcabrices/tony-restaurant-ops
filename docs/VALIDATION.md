@@ -1,5 +1,13 @@
 # Validation record
 
+## Reports and reliability — December 26, 2026
+
+- 395 public tests passed locally on Windows with synthetic records, and the public-tree guard passed.
+  This was an ordinary local run, not the native AppContainer run used for earlier releases.
+- Scripted model replies test orchestration, not live model accuracy. No vendor account, real
+  guest record or credential was used for this edition.
+- A fresh Windows VM install remains untested. Hosted CI applies only to the commits it ran on.
+
 ## AI-first answering — November 24, 2026
 
 - 217 public tests passed in the native Windows AppContainer with synthetic records,

@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import re
 
-from .calculations import business_day, check_metrics, money, parsed
+from .calculations import business_day, check_metrics, money, parsed, still_ahead
 from .providers import ProviderError
 
 MAX_PAGES = 60
@@ -30,8 +30,7 @@ def number(value):
 
 def project(order, day, now, minimum, maximum, basis):
     if order.get('deleted') or order.get('voided') or order.get('excessFood'): return None
-    promised = parsed(order.get('promisedDate') or order.get('estimatedFulfillmentDate'))
-    if order.get('approvalStatus') == 'FUTURE' or (promised and promised > now): return None
+    if still_ahead(order, day, now): return None
     checks = []; seen = set()
     if len(order.get('checks') or []) > 100: raise ValueError('Check count exceeds receipt projection limit.')
     for check in order.get('checks') or []:

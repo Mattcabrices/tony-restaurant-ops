@@ -7,10 +7,11 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import re
 
-from .calculations import business_day, sales_summary
+from .calculations import business_day, closed_holiday, sales_summary
 from .providers import ProviderError
 from .item_sales import menu_names
 from .whole_pizzas import whole_pizza_summary
+from .pickup_day import made_on
 from .pmix import product_mix
 from .clover_history import pizza_size
 from .pmix import product
@@ -29,6 +30,12 @@ METRICS = {
 }
 MAX_LIVE_DAYS = 7
 MAX_LIVE_PAGES = 20
+# Pizza days also read up to 14 earlier business dates for preorders made that day.
+MAX_LIVE_PIZZA_PAGES = 60
+
+
+class PageBudget(Exception):
+    pass
 
 
 def requested_dates(start, end):
@@ -40,7 +47,7 @@ def requested_dates(start, end):
 
 def clover_values(db, days, metric, dimension=''):
     first,last=days[0].isoformat(),days[-1].isoformat()
-    covered=db.rows('SELECT * FROM clover_days WHERE day>=? AND day<=? ORDER BY day',(first,last))
+    covered=db.rows('SELECT * FROM clover_days WHERE day>=? AND day<=? AND day>=(SELECT MIN(day) FROM clover_days WHERE paid_orders>0) ORDER BY day',(first,last))
     if metric in {'labor_hours','channel_sales'}:return []
     values={r['day']:{'date':r['day'],'value':r['gross_line_cents']/100 if metric=='sales' else r['paid_orders'],
         'fresh_at':r['imported_at'],'quality':'imported','unlinked_custom_lines':r['custom_lines']} for r in covered}
@@ -105,24 +112,47 @@ async def business_lookup(db, toast, corner, metric, start, end, *,dimension='',
     clover=clover_values(db,days,metric,dimension)
     toast_rows=stored_toast(corner,days,metric,dimension,closeout)
     by_day={r['date']:r for r in toast_rows if r['date']<today.isoformat()}
+    for row in by_day.values():
+        # Stored as an empty, unconfirmed day; on these holidays that means closed.
+        if row['value'] is None and row['quality']=='unconfirmed_zero' and closed_holiday(date.fromisoformat(row['date'])):
+            row.update(value=0,quality='closed_holiday')
     # Fresh reads repair missing/flagged recent observations, never extrapolate.
     missing=[d for d in days if d>=today-timedelta(days=31) and
         (d.isoformat() not in by_day or by_day[d.isoformat()]['value'] is None)]
-    pages=0;live_days=0;names=None
+    pages=0;live_days=0;names=None;fetched={}
+    page_limit=MAX_LIVE_PIZZA_PAGES if metric=='whole_pizzas' else MAX_LIVE_PAGES
+
+    async def placed_orders(placed):
+        nonlocal pages
+        if placed not in fetched:
+            orders=[]
+            while True:
+                if pages>=page_limit:raise PageBudget()
+                page=len(orders)//100+1;pages+=1
+                batch=await toast.get('/orders/v2/ordersBulk',{'businessDate':placed.strftime('%Y%m%d'),
+                    'page':page,'pageSize':100},ttl=120)
+                if not isinstance(batch,list) or len(batch)>100 or any(not isinstance(r,dict) for r in batch):
+                    raise ProviderError('Malformed Toast response.')
+                orders.extend(batch)
+                if len(batch)<100:break
+            fetched[placed]=orders
+        return fetched[placed]
+
     if toast is not None and metric not in {'labor_hours','channel_sales'}:
+        failures=0
         try:
             async with asyncio.timeout(60):
-                for day in missing[:MAX_LIVE_DAYS]:
-                    orders=[];complete=False
-                    while pages<MAX_LIVE_PAGES:
-                        page=len(orders)//100+1;pages+=1
-                        batch=await toast.get('/orders/v2/ordersBulk',{'businessDate':day.strftime('%Y%m%d'),
-                            'page':page,'pageSize':100},ttl=120)
-                        if not isinstance(batch,list) or len(batch)>100 or any(not isinstance(r,dict) for r in batch):
-                            raise ProviderError('Malformed Toast response.')
-                        orders.extend(batch)
-                        if len(batch)<100:complete=True;break
-                    if not complete:
+                # Newest first: a page or time limit must never cost the most recent days.
+                for day in missing[::-1][:MAX_LIVE_DAYS]:
+                    try:
+                        orders=await placed_orders(day)
+                        made=await made_on(placed_orders,day,closeout,today) if metric=='whole_pizzas' else None
+                    except (ProviderError,ValueError,TypeError,KeyError):
+                        # One bad date must not cost the others; two in a row means Toast itself is down.
+                        failures+=1;notes.append(day.isoformat()+' could not be read from Toast.')
+                        if failures>=2:raise
+                        continue
+                    except PageBudget:
                         notes.append('Live order page budget reached; incomplete dates withheld.');break
                     live_days+=1
                     summary=sales_summary(orders,day,now,closeout)
@@ -132,7 +162,7 @@ async def business_lookup(db, toast, corner, metric, start, end, *,dimension='',
                         if names is None:names=menu_names(await toast.get('/menus/v2/menus',ttl=3600))
                         if not names:raise ProviderError('Menu classification unavailable.')
                         if metric=='whole_pizzas':
-                            report=whole_pizza_summary(orders,day,now,closeout,group_names=names)
+                            report=whole_pizza_summary(made,day,now,closeout,group_names=names,pickup=True)
                             value=report['by_size'][dimension] if dimension and report['quantity'] is not None else report['quantity']
                         else:
                             category='wings' if metric.startswith('wing') else 'fingers'
@@ -141,7 +171,8 @@ async def business_lookup(db, toast, corner, metric, start, end, *,dimension='',
                             value=mix['total_pieces' if metric.endswith('pieces') else 'portion_orders'] if report['exact'] else None
                     # Empty historical API response is not independent proof of zero.
                     quality='complete' if value is not None and summary['orders'] and day<today else 'partial_or_unconfirmed'
-                    by_day[day.isoformat()]={'date':day.isoformat(),'value':value if quality=='complete' else None,
+                    if not orders and day<today and closed_holiday(day):value,quality=0,'closed_holiday'
+                    by_day[day.isoformat()]={'date':day.isoformat(),'value':value if quality in {'complete','closed_holiday'} else None,
                         'observed_value':value,'quality':quality,'fresh_at':now.isoformat(),'retrieval':'live Toast API'}
         except (ProviderError,TimeoutError,ValueError,TypeError,KeyError,OSError):
             notes.append('Live Toast retrieval unavailable or interrupted; retained stored aggregates and explicit gaps.')
@@ -164,5 +195,5 @@ async def business_lookup(db, toast, corner, metric, start, end, *,dimension='',
             'Missing, flagged, unconfirmed-zero and current-day values are not completed-day totals. Coverage is not lifetime history.',
             'Stored observations are historical snapshots and may predate corrections. Live repair is bounded to seven recent missing dates per query.',
             'Whole pizzas exclude slices, calzones, package contents and modifiers. Wings/fingers distinguish portions and known pieces.',
-            'Toast labor excludes unrecorded Homebase hours; it is not complete restaurant labor. Channel data needs a verified mapping.',
+            'Toast labor excludes hours recorded in another timeclock system; it may not be complete restaurant labor. Channel data needs a verified mapping.',
             'This tool retrieves actuals only. Bookings and forecasts are separate; profit requires verified cost data.']}

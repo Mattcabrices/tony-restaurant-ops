@@ -5,12 +5,13 @@ from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
-from .storage import ROOT
 import re
 
 from .calculations import business_day,parsed
 from .item_sales import number
+from .storage import ROOT
 from .pizza_splits import reconcile_pizza_splits
+from .pickup_day import LIMITATION,made_day,made_hour
 
 SIZES=('Lrg','Med','Mini','GF')
 PREFIX={'large':'Lrg','medium':'Med','mini':'Mini','gf':'GF'}
@@ -38,8 +39,9 @@ def load_mapping():
     return value,hashlib.sha256(raw).hexdigest()
 
 
-def whole_pizza_summary(orders,day,observed_at,closeout,mapping=None,group_names=None):
-    return _pizza_summary(orders,day,observed_at,closeout,mapping,group_names,booked=False)
+def whole_pizza_summary(orders,day,observed_at,closeout,mapping=None,group_names=None,pickup=False):
+    """With pickup=True, `orders` are the orders made on `day` (see pickup_day.made_on), whatever day they were placed."""
+    return _pizza_summary(orders,day,observed_at,closeout,mapping,group_names,booked=False,pickup=pickup)
 
 
 def booked_whole_pizza_summary(orders,day,observed_at,closeout,mapping=None,group_names=None):
@@ -51,10 +53,10 @@ def booked_whole_pizza_summary(orders,day,observed_at,closeout,mapping=None,grou
     return _pizza_summary(orders,day,observed_at,closeout,mapping,group_names,booked=True)
 
 
-def _pizza_summary(orders,day,observed_at,closeout,mapping,group_names,*,booked):
+def _pizza_summary(orders,day,observed_at,closeout,mapping,group_names,*,booked,pickup=False):
     if mapping is None:mapping,mapping_sha=load_mapping()
     else:mapping_sha=hashlib.sha256(json.dumps(mapping,sort_keys=True).encode()).hexdigest()
-    totals={size:Decimal(0) for size in SIZES};issues=Counter();items=Counter()
+    totals={size:Decimal(0) for size in SIZES};issues=Counter();items=Counter();shifts={}
     if not orders and not booked:issues['unconfirmed_empty_day']+=1
     group_names=group_names or {}
     seen_orders=set();seen_selections=set();reconciled=Counter()
@@ -63,13 +65,18 @@ def _pizza_summary(orders,day,observed_at,closeout,mapping,group_names,*,booked)
         if not booked and order.get('approvalStatus')=='FUTURE':continue
         promised=parsed(order.get('promisedDate') or order.get('estimatedFulfillmentDate'))
         if not booked and promised and promised>observed_at:continue
-        if not booked and order.get('businessDate') is not None and str(order['businessDate'])!=day.strftime('%Y%m%d'):
+        if pickup:
+            made=made_day(order,closeout)
+            if made is not None and made!=day:continue
+        elif not booked and order.get('businessDate') is not None and str(order['businessDate'])!=day.strftime('%Y%m%d'):
             issues['unexpected_business_date']+=1;continue
         guid=order.get('guid')
         if not guid:issues['missing_order_ids']+=1
         if guid and guid in seen_orders:
             issues['duplicate_orders']+=1;continue
         if guid:seen_orders.add(guid)
+        hour=made_hour(order)
+        shift='time unknown' if hour is None else 'morning (before 4 PM)' if closeout<=hour<16 else 'night (4 PM to close)'
         order,split_counts=reconcile_pizza_splits(order,mapping)
         reconciled.update(split_counts)
         for check in order.get('checks') or []:
@@ -107,16 +114,19 @@ def _pizza_summary(orders,day,observed_at,closeout,mapping,group_names,*,booked)
                     issues['invalid_pizza_quantity']+=1;continue
                 totals[size]+=quantity
                 items[(name,size)]+=quantity
+                shifts.setdefault(shift,Counter())[size]+=quantity
     if not booked and day>=business_day(observed_at,closeout):issues['business_day_not_closed']+=1
     exact=not issues
     return {'business_date':day.isoformat(),'source':'Toast top-level orders and explicit menu identity mapping',
-        'calculation_version':'booked-whole-pizza-v1' if booked else 'whole-pizza-v2-linked-splits','reconciliation':dict(reconciled),
+        'calculation_version':'booked-whole-pizza-v1' if booked else 'whole-pizza-v4-pickup-day' if pickup else 'whole-pizza-v3-check-family','reconciliation':dict(reconciled),
         'mapping_version':mapping['version'],'mapping_sha256':mapping_sha,'mapping_verified_at':mapping.get('verified_at'),
         'observed_quantity':number(sum(totals.values(),Decimal(0))),
         'quantity':number(sum(totals.values(),Decimal(0))) if exact else None,
         'by_size':{size:number(value) for size,value in totals.items()},'quality':'complete' if exact else 'partial',
         'items':[{'name':name,'size':size,'quantity':number(value)} for (name,size),value in sorted(items.items())],
+        **({'by_shift':{shift:{'all':number(sum(sizes.values(),Decimal(0))),**{size:number(value) for size,value in sizes.items()}} for shift,sizes in sorted(shifts.items())},
+            'shift_basis':'When the order was due (promised or estimated ready time), so preorders count in the shift that made them; the shifts add up to the day.'} if pickup else {}),
         'issues':dict(issues),'orders_scanned':len(orders),
         'limitations':['Ordered top-level whole pizzas only; packages, slices, calzones and modifiers excluded.',
             'Refunded units are not subtracted: refund amounts do not establish refunded item quantities.',
-            'Current menu identity mapping is not proof that all historical menu items are covered. Only explicitly linked, check-family/price/quantity-verified split groups reconcile; other split/duplicate or invalid records withhold the exact total.']}
+            'Current menu identity mapping is not proof that all historical menu items are covered. Only explicitly linked, check-family/price/quantity-verified split groups reconcile; other split/duplicate or invalid records withhold the exact total.']+([LIMITATION] if pickup else [])}

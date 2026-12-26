@@ -141,7 +141,8 @@ class ChatGPT:
         fields.update(expires_at=time.time() + int(tokens.get('expires_in', 3600)), scopes=tokens.get('scope', '').split())
         return fields
 
-    async def token(self):
+    async def token(self, rejected=None):
+        """rejected: a token the API just refused; refresh even if it looks unexpired."""
         self.db.set('ai_stage', 'authentication')
         async with self.lock:
             client = self.db.get('active_account')
@@ -151,16 +152,17 @@ class ChatGPT:
                 raise AIError('sign_in_required')
             if 'chatgpt.tokens.use.direct' not in record.get('scopes', []):
                 raise AIError('plan_permission_required')
-            if record.get('expires_at', 0) < time.time() + 60:
+            refused = rejected is not None and record['access_token'] == rejected
+            if refused or record.get('expires_at', 0) < time.time() + 60:
                 if not record.get('refresh_token'):
                     raise AIError('sign_in_required')
                 earliest = record.get('earliest_refresh_at', 0)
                 if isinstance(earliest, str):
                     from .calculations import parsed
                     earliest = parsed(earliest).timestamp()
-                if earliest and time.time() < earliest:
-                    if record.get('expires_at', 0) <= time.time():
-                        raise AIError('refresh_not_yet_available')
+                # The hint only delays an early refresh. An expired token must always be
+                # refreshed, or Tony stays offline until the hint passes.
+                if not refused and earliest and time.time() < earliest and time.time() < record.get('expires_at', 0):
                     return record['access_token']
                 try:
                     tokens = await self.token_request(dict(grant_type='refresh_token', client_id=client,
@@ -221,7 +223,7 @@ class ChatGPT:
     def limit_retry_due(self, minutes=30):
         """A usage limit resets upstream; an owner question may probe it once per window."""
         reason = self.db.get('ai_pause_reason') or {}
-        if reason.get('code') != 'subscription_sharing_usage_limit_exceeded':
+        if reason.get('code') not in {'subscription_sharing_usage_limit_exceeded', 'subscription_sharing_user_not_eligible'}:
             return False
         try:
             age = datetime.now(timezone.utc) - datetime.fromisoformat(reason['at'])
@@ -245,6 +247,16 @@ class ChatGPT:
         if self.db.get('ai_paused'):
             raise AIError('plan_requests_paused_check_usage')
         token = await self.token()
+        try:
+            return await self._infer(token, inputs, tools, tool_choice, local_output_chars)
+        except AIError as error:
+            if error.status != 401 or not self.selected().get('refresh_token'):
+                raise
+        # Refused although the saved expiry looked fine: refresh once, then try once more.
+        token = await self.token(rejected=token)
+        return await self._infer(token, inputs, tools, tool_choice, local_output_chars)
+
+    async def _infer(self, token, inputs, tools, tool_choice, local_output_chars):
         models = await self.models()
         selected = self.db.get('model:' + str(self.db.get('active_account')))
         if selected not in [m['slug'] for m in models]:

@@ -2,12 +2,18 @@
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 
-from .calculations import parsed
-from .item_sales import number, terms
+from .calculations import parsed, still_ahead
+from .item_names import matches as named, tokens as item_tokens
+from .item_sales import number
+
+
+def tokens(text):
+    """"Whole" and "free" are filler in an item name but real choices on a modifier."""
+    return item_tokens(text) | ({'whole', 'free'} & set(str(text or '').casefold().split()))
 
 
 def modifier_sales_summary(orders_by_day, names, now, query='', parent_query=''):
-    wanted, parent_wanted = terms(query), terms(parent_query)
+    wanted, parent_wanted = query.strip(), parent_query.strip()
     counts = defaultdict(lambda: Decimal(0))
     seen_orders, seen_parents = set(), set()
     orders_by_modifier = defaultdict(set)
@@ -33,10 +39,7 @@ def modifier_sales_summary(orders_by_day, names, now, query='', parent_query='')
                 continue
             seen_orders.add(order_key)
             scanned += 1
-            if not active(order) or order.get('excessFood') or order.get('approvalStatus') == 'FUTURE':
-                continue
-            promised = parsed(order.get('promisedDate') or order.get('estimatedFulfillmentDate'))
-            if promised and promised > now:
+            if not active(order) or order.get('excessFood') or still_ahead(order, day, now):
                 continue
             for check in order.get('checks') or []:
                 if not active(check):
@@ -54,7 +57,7 @@ def modifier_sales_summary(orders_by_day, names, now, query='', parent_query='')
                     parent_name = parent.get('displayName') or ''
                     if not parent_name:
                         raise ValueError('Active parent selection has no display name.')
-                    if parent_wanted and not parent_wanted <= terms(parent_name):
+                    if parent_wanted and not named(parent_wanted, parent_name):
                         continue
                     # A Toast modifier quantity already reflects its parent's selected
                     # quantity. The same modifier may be selected twice intentionally.
@@ -77,10 +80,19 @@ def modifier_sales_summary(orders_by_day, names, now, query='', parent_query='')
                             visit(mod.get('modifiers'), depth + 1)
                     visit(parent.get('modifiers'), 1)
 
-    phrase = ' '.join(query.casefold().split())
-    phrase_keys = {key for key in counts if phrase and phrase in ' '.join((key[0] + ' ' + key[1]).casefold().split())}
-    selected = {key for key in counts if (key in phrase_keys if phrase_keys else
-                                         not wanted or wanted <= terms(key[0] + ' ' + key[1]))}
+    # The words must sit in the modifier's name or in its group's name; only when neither has them are both read together.
+    words = tokens(wanted)
+    selected = {key for key in counts if not wanted or words and (words <= tokens(key[0]) or words <= tokens(key[1]))}
+    # "Extra cheese" must not also count "Extra Bleu Cheese" when the words appear side by side somewhere.
+    order = [t for w in wanted.split() for t in tokens(w)]
+
+    def side_by_side(name):
+        have = [t for w in name.split() for t in tokens(w)]
+        return any(have[i:i + len(order)] == order for i in range(len(have) - len(order) + 1))
+    exact_words = {key for key in selected if side_by_side(key[0]) or side_by_side(key[1])} if len(order) > 1 else set()
+    selected = exact_words or selected
+    if words and not selected:
+        selected = {key for key in counts if words <= tokens(key[0] + ' ' + key[1])}
     matched_orders = set().union(*(orders_by_modifier[key] for key in selected)) if selected else set()
     matches = [{'modifier': mod, 'option_group': group, 'parent_item': parent,
                 'depth': depth, 'selections': number(amount)}

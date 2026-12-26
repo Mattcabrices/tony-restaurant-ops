@@ -1,5 +1,23 @@
 # Release notes
 
+## December 26, 2026 — reports and reliability
+
+- New reports over any dates: one item's sales, tips and what sells with it; sales and tips
+  by table, server, channel, time of day or date; and who was clocked in. Percentages say
+  what they are a share of.
+- Added the bounded read-only Toast query language, its local history and
+  `scripts/collect_toast_history.py`. An empty vendor response never erases a saved day.
+- Whole pizzas now count on the day they are due, not the day ordered, and can be split into
+  morning and night. **This changes pizza counts for days with preorders.** Sales still count
+  on the day ordered.
+- Once a business day has closed, a preorder placed that day counts in its sales.
+- An expired ChatGPT token is always refreshed instead of waiting for a later hint.
+- A Telegram reply that fails to send is retried, and one bad message no longer blocks later ones.
+- `/writeup new` keeps earlier coaching drafts; only `/writeup clear` deletes them.
+- Item searches match whole words, sizes and plurals, and offer similar names.
+- New optional setting `closed_holidays`. No holiday is assumed closed by default.
+- ezCater order reports are not included: this edition validates receipts only.
+
 ## November 24, 2026 — AI-first answering
 
 - Ordinary chat now uses one AI tool loop; the keyword router, masked planner, dialogue

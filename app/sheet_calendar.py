@@ -97,8 +97,8 @@ def parse_workbook(data):
                 if note:
                     events.append({'date': event_date.isoformat(), 'text': note, 'sheet': name,
                                    'cell': f'{column}{row+1}'})
-    if len(events) < 10:
-        raise ValueError('No substantial event notes were found in the monthly tabs.')
+    if not events:
+        raise ValueError('No event notes were found in the monthly tabs.')
     return {'year': year, 'events': events}
 
 
@@ -124,10 +124,16 @@ class SheetCalendar:
             response.raise_for_status()
             return parse_workbook(response.content)
 
+    def _keep_year(self, old, new):
+        """The Sheet holds one year. When it rolls over, last year's events stay readable."""
+        if old.get('year') and old['year'] != new['year']:
+            self.db.set(f'sheet_calendar_year:{old["year"]}', old)
+
     async def connect(self, link):
         identifier = sheet_id(link)
         snapshot = await self._fetch(identifier)
         snapshot.update(fetched_at=utcnow(), source_id=identifier)
+        self._keep_year(self.db.get('sheet_calendar_snapshot') or {}, snapshot)
         self.vault.update(sheet_calendar={'id': identifier})
         self.db.set('sheet_calendar_snapshot', snapshot)
         self.db.set('sheet_calendar_error', None)
@@ -157,6 +163,9 @@ class SheetCalendar:
             try:
                 fresh = await self._fetch(identifier)
                 fresh.update(fetched_at=utcnow(), source_id=identifier)
+                if len(fresh['events']) < 10 and fresh['year'] == snapshot.get('year'):
+                    raise ValueError('No substantial event notes were found in the monthly tabs.')
+                self._keep_year(snapshot, fresh)
                 self.db.set('sheet_calendar_snapshot', fresh)
                 self.db.set('sheet_calendar_error', None)
             except (httpx.HTTPError, ValueError, zipfile.BadZipFile, ET.ParseError, KeyError, IndexError) as error:
@@ -169,11 +178,22 @@ class SheetCalendar:
             raise ValueError('Calendar range must be chronological and at most 367 days.')
         await self.refresh()
         snapshot = self.db.get('sheet_calendar_snapshot') or {}
-        matches = [entry for entry in snapshot.get('events', []) if start <= entry['date'] <= end]
+        entries, covered = [], {snapshot.get('year')}
+        for year in range(first.year, last.year + 1):
+            saved = self.db.get(f'sheet_calendar_year:{year}') if year != snapshot.get('year') else None
+            if saved:
+                entries += saved.get('events', [])
+                covered.add(year)
+        entries += snapshot.get('events', [])
+        matches = sorted((e for e in entries if start <= e['date'] <= end), key=lambda e: e['date'])
+        uncovered = [year for year in range(first.year, last.year + 1) if year not in covered]
+        warning = (f'The connected Sheet has no {", ".join(map(str, uncovered))} dates, so an empty result there means "not entered or not connected", never "no events".'
+                   if uncovered else None)
         return {'source': 'the restaurant shared Google Sheet (read-only monthly tabs)',
                 'source_url': f'https://docs.google.com/spreadsheets/d/{self.id()}/edit' if self.id() else None,
                 'fetched_at': snapshot.get('fetched_at'), 'year': snapshot.get('year'),
                 'weekly_refresh_schedule': self.status()['weekly_refresh_schedule'],
+                'years_not_covered': uncovered, 'warning': warning,
                 'range': {'start': start, 'end': end}, 'events': matches[:limit],
                 'omitted': max(0, len(matches)-limit), 'error': self.db.get('sheet_calendar_error'),
                 'limitations': ['Event notes are entered by staff and may be tentative or outdated.',

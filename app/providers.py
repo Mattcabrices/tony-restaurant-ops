@@ -12,9 +12,10 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel
 
-from .calculations import ET, bounds, business_day, change, labor_summary, money, reporting_week_start, sales_summary, parsed
+from .calculations import ET, bounds, business_day, change, labor_summary, money, reporting_week_start, sales_summary, still_ahead
 from .item_sales import item_sales_summary, menu_names
 from .whole_pizzas import whole_pizza_summary,whole_pizza_query,load_mapping
+from .pickup_day import made_on
 from .pizza_splits import reconcile_pizza_splits
 from .modifier_sales import modifier_sales_summary
 from .pmix import product_mix
@@ -66,8 +67,9 @@ class Toast:
 
     async def get(self, path, params=None, ttl=0):
         single_order=bool(re.fullmatch(r'/orders/v2/orders/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}',path))
-        dining_option=bool(re.fullmatch(r'/config/v2/diningOptions/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}',path))
-        if not single_order and not dining_option and not path.startswith(('/orders/v2/ordersBulk', '/labor/v1/', '/stock/v1/inventory', '/restaurants/v1/restaurants/', '/menus/v2/menus')):
+        dining_option=bool(re.fullmatch(r'/config/v2/(?:diningOptions|tables|revenueCenters)/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}',path))
+        payment_read=path=='/orders/v2/payments' or bool(re.fullmatch(r'/orders/v2/payments/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}',path))
+        if not single_order and not dining_option and not payment_read and not path.startswith(('/orders/v2/ordersBulk', '/labor/v1/', '/stock/v1/inventory', '/restaurants/v1/restaurants/', '/menus/v2/menus')):
             raise ProviderError('Endpoint is outside the read-only allowlist.')
         key = path + str(sorted((params or {}).items()))
         if key in self.cache and time.time() - self.cache[key][0] < ttl:
@@ -150,7 +152,8 @@ class Toast:
             observed_at=datetime.now(timezone.utc)
             size=whole_pizza_query(query)
             if size is not None:
-                verified=whole_pizza_summary(orders,day,observed_at,closeout,group_names=names)
+                made=await made_on(self.orders,day,closeout,business_day(observed_at,closeout))
+                verified=whole_pizza_summary(made,day,observed_at,closeout,group_names=names,pickup=True)
                 count=verified['observed_quantity'] if size=='all' else verified['by_size'][size]
                 start,end=bounds(day,closeout)
                 result={**verified,'period_start':start.isoformat(),'period_end':end.isoformat(),'query':query,
@@ -164,9 +167,7 @@ class Toast:
                 try:
                     mapping,_=load_mapping();normalized=[]
                     for order in orders:
-                        promised=parsed(order.get('promisedDate') or order.get('estimatedFulfillmentDate'))
-                        if (order.get('deleted') or order.get('voided') or order.get('excessFood') or order.get('approvalStatus')=='FUTURE'
-                            or (promised and promised>observed_at)):
+                        if order.get('deleted') or order.get('voided') or order.get('excessFood') or still_ahead(order,day,observed_at,closeout):
                             normalized.append(order);continue
                         revised,counts=reconcile_pizza_splits(order,mapping);normalized.append(revised)
                         for key,value in counts.items():reconciled[key]+=value
@@ -355,7 +356,8 @@ class Toast:
             limitations.append(f'Restaurant cutoff unavailable; configured {closeout:02}:00 Eastern cutoff used.')
         closeout = int(closeout)
         day = report_day or business_day(now, closeout)
-        first = min(day.replace(day=1), day - timedelta(days=13))
+        partial = report_day is None  # Today is still open, so trends use finished days only.
+        first = min(day.replace(day=1), day - timedelta(days=13 + partial))
         daily = []
         raw_today = None
         d = first
@@ -430,8 +432,9 @@ class Toast:
         start_week = reporting_week_start(day, settings.get('workweek_start') if settings.get('workweek_start') is not None else 0)
         wtd = sum(x['net_sales'] for x in daily if x['date'] >= start_week.isoformat())
         mtd = sum(x['net_sales'] for x in daily if x['date'] >= day.replace(day=1).isoformat())
-        seven = sum(x['net_sales'] for x in daily[-7:])
-        prevseven = sum(x['net_sales'] for x in daily[-14:-7])
+        finished = daily[:-1] if partial else daily
+        seven = sum(x['net_sales'] for x in finished[-7:])
+        prevseven = sum(x['net_sales'] for x in finished[-14:-7])
         return {'mode': 'live', 'source': 'Toast', 'fresh_at': utcnow(), 'cache_max_age_seconds': 120, 'business_date': day.isoformat(),
                 'period_start': bounds(day, closeout)[0].isoformat(), 'period_end': bounds(day, closeout)[1].isoformat(),
                 'today': today, 'daily': daily, 'wtd': money(wtd), 'week_start': start_week.isoformat(),

@@ -89,7 +89,7 @@ def test_split_provenance_is_saved_and_revises_partial_snapshot(tmp_path):
     full=summary(order());save_whole_pizzas(s.store,full)
     row=latest_counts(s.store)[0]
     assert row['quantity']==1 and row['quality']=='complete'
-    assert row['calculation_version']=='whole-pizza-v2-linked-splits'
+    assert row['calculation_version']=='whole-pizza-v3-check-family'
     assert json.loads(row['reconciliation'])['groups']==1
     assert len(s.store.rows('SELECT * FROM item_count_snapshots'))==2
 

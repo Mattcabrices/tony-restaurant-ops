@@ -34,4 +34,6 @@ async def deliver_briefing(ops, telegram, manual=False):
             ops.db.set('briefing_delivery',ops.db.get('telegram_delivery'))
         if not manual:
             ops.db.set(key, True)
+            # A pointer only: the briefing can quote email, so its text is read through a sealing tool.
+            ops.db.message('telegram', 'assistant', f"[Sent the {report['day']} morning briefing. get_morning_briefing has its text.]")
         return {'status':'Delivered to configured private Telegram chat', 'day':report['day'], 'ai':bool(report['ai'])}

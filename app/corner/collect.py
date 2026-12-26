@@ -12,6 +12,8 @@ from ..item_sales import menu_names, item_sales_summary
 from ..pmix import product_mix, product
 from ..providers import Toast, ProviderError
 from ..whole_pizzas import whole_pizza_summary
+from ..pickup_day import made_on
+from ..toast_labels import names_pending, resolve_labels
 from .item_quality import save_whole_pizzas
 from .store import now
 
@@ -68,7 +70,7 @@ def import_clover(store, database):
         connection.close()
 
 
-async def collect_toast(store, vault, first, last, closeout=4, channel_mapping=None, budget=None):
+async def collect_toast(store, vault, first, last, closeout=4, channel_mapping=None, budget=None, history=None):
     first, last = date.fromisoformat(first), date.fromisoformat(last)
     current = business_day(datetime.now(timezone.utc), closeout)
     if first > last or (last-first).days > 6 or last >= current:
@@ -87,11 +89,29 @@ async def collect_toast(store, vault, first, last, closeout=4, channel_mapping=N
                 raise ValueError('Target day is not closed according to Toast cutoff.')
             names = menu_names(await toast.get('/menus/v2/menus', ttl=3600))
             rows, limitations, datasets = [], [], []
+            fetched = {}
+
+            async def placed_orders(placed):
+                # Each business date is read once per run, shared with the preorder search.
+                if placed not in fetched:
+                    fetched[placed] = await toast.orders(placed)
+                return fetched[placed]
+
             for offset in range((last-first).days+1):
                 day = first + timedelta(days=offset)
                 day_start = len(rows)
-                orders = await toast.orders(day)
+                orders = await placed_orders(day)
                 observed = datetime.now(timezone.utc)
+                if history is not None:
+                    try:
+                        # Reuse a fully fetched day. Only table/channel names never seen
+                        # before are requested; no identities or raw records are stored.
+                        labels=await asyncio.to_thread(history.labels)
+                        await resolve_labels(toast.get,orders,labels)
+                        if names_pending(orders,labels):raise ValueError('Some names could not be read.')
+                        await asyncio.to_thread(history.capture,orders,day,observed,cutoff,labels,names)
+                    except (OSError,ValueError,TypeError,sqlite3.Error):
+                        limitations.append(day.isoformat()+': detailed local history update unavailable; research collection continues.')
                 summary = sales_summary(orders, day, observed, cutoff)
                 quality = 'complete' if summary['orders'] else 'unconfirmed_zero'
                 def add(metric, value, dimension='all', quality_label=quality):
@@ -110,7 +130,11 @@ async def collect_toast(store, vault, first, last, closeout=4, channel_mapping=N
                 pizzas = item_sales_summary(orders, names, day, observed, cutoff, 'pizza')
                 add('toast.item_portions', pizzas['matched_quantity'], 'pizza')
                 try:
-                    whole_pizzas=whole_pizza_summary(orders,day,observed,cutoff,group_names=names)
+                    made=await made_on(placed_orders,day,cutoff,current)
+                    whole_pizzas=whole_pizza_summary(made,day,observed,cutoff,group_names=names,pickup=True)
+                except ProviderError:
+                    whole_pizzas=None
+                    limitations.append(day.isoformat()+': earlier preorders could not be searched; whole-pizza total withheld.')
                 except (ValueError,OSError,KeyError,TypeError):
                     whole_pizzas=None
                     limitations.append(day.isoformat()+': verified whole-pizza mapping unavailable; total withheld.')
@@ -163,12 +187,12 @@ def backfill_window(store, first, last):
     return start.isoformat(), end.isoformat()
 
 
-async def backfill_toast(store, vault, first, last, closeout=4, channel_mapping=None, budget=None):
+async def backfill_toast(store, vault, first, last, closeout=4, channel_mapping=None, budget=None, history=None):
     window = backfill_window(store, first, last)
     if not window:
         return {'status': 'complete', 'scope': [first, last]}
     try:
-        result = await collect_toast(store, vault, *window, closeout, channel_mapping, budget)
+        result = await collect_toast(store, vault, *window, closeout, channel_mapping, budget, **({'history':history} if history is not None else {}))
         return {'status': 'chunk_collected', 'window': window, 'result': result}
     except ProviderError as error:
         if 'budget' not in str(error):

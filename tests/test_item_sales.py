@@ -33,13 +33,13 @@ def test_large_pizzas_are_item_quantities_not_large_named_products():
         {'guid': 'four', 'excessFood': True, 'checks': [{'selections': [selection('Large Cheese', 'pizza', 9)]}]},
     ]
     result = item_sales_summary(orders, groups, date(2026, 10, 13), datetime(2026, 10, 14, 9, tzinfo=ET), 4, 'large pizzas')
-    assert result['exact'] and result['matched_quantity'] == 5
-    assert result['orders_with_matches'] == 1 and result['matching_selection_lines'] == 2
+    assert result['exact'] and result['matched_quantity'] == 13  # The preorder counts once its order day closes.
+    assert result['orders_with_matches'] == 2 and result['matching_selection_lines'] == 3
     assert [(row['name'], row['quantity']) for row in result['items']] == [
-        ('Large Ultimate Pepperoni', 3), ('Large Cheese', 2)]
+        ('Large Cheese', 10), ('Large Ultimate Pepperoni', 3)]
     assert result['period_start'] == '2026-10-13T04:00:00-04:00'
     assert result['period_end'] == '2026-10-14T04:00:00-04:00'
-    assert item_sales_summary(orders, groups, date(2026, 10, 13), datetime(2026, 10, 14, 9, tzinfo=ET), 4, 'cheese pizza')['matched_quantity'] == 2
+    assert item_sales_summary(orders, groups, date(2026, 10, 13), datetime(2026, 10, 14, 9, tzinfo=ET), 4, 'cheese pizza')['matched_quantity'] == 10
 
 
 def test_unknown_menu_group_withholds_exact_count():
