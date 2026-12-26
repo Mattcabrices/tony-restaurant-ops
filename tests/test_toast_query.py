@@ -3,6 +3,7 @@ import json
 from datetime import date,datetime,timezone
 from types import SimpleNamespace
 import pytest
+pytest.importorskip('msal', reason='Operational Windows dependencies required.')
 
 pytestmark = pytest.mark.usefixtures('sample_restaurant')
 from pydantic import ValidationError

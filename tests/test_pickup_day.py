@@ -2,6 +2,7 @@
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
+pytest.importorskip('msal', reason='Operational Windows dependencies required.')
 
 from app.business_lookup import business_lookup
 from app.calculations import ET, business_day
