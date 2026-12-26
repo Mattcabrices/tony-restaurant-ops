@@ -6,7 +6,7 @@ from .storage import ROOT
 
 DEFAULT = {'restaurant_name':'Your restaurant','public_location':'','public_hosts':[],
            'pieces_per_portion':{},'company_values':['Service','Quality','Teamwork','Safety'],
-           'research_topics':[],'toast_start_date':'','share_guest_contacts_with_ai':False}
+           'research_topics':[],'toast_start_date':'','closed_holidays':[],'share_guest_contacts_with_ai':False}
 
 
 def profile():
@@ -25,7 +25,7 @@ def profile():
     pieces=value['pieces_per_portion']
     if not isinstance(pieces,dict) or len(pieces)>200 or any(not isinstance(k,str) or len(k)>120 or type(v)!=int or not 1<=v<=1000 for k,v in pieces.items()):
         raise ValueError('Use confirmed piece counts with exact lower-case menu labels.')
-    for key,limit,max_chars in [('company_values',12,60),('research_topics',3,250)]:
+    for key,limit,max_chars in [('company_values',12,60),('research_topics',3,250),('closed_holidays',20,40)]:
         rows=value[key]
         if not isinstance(rows,list) or len(rows)>limit or any(not isinstance(s,str) or not s or len(s)>max_chars or any(ord(c)<32 for c in s) for s in rows):
             raise ValueError('Invalid profile list.')

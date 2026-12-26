@@ -75,7 +75,7 @@ def telegram_briefing(report):
         sections.append('LARGE ORDERS\n'+'\n'.join('• '+amount+' · '+local_stamp(stamp) for amount,stamp in orders[:4])+
                         (f'\n+{total-4} additional orders; review upcoming-order details' if total>4 else ''))
     elif find('0 upcoming large orders'):
-        sections.append('LARGE ORDERS\nNone returned in the scanned window.')
+        sections.append('LARGE ORDERS\n'+('Could not check every coming day. Look in Toast before assuming there are none.' if 'scan incomplete' in source else 'None returned in the scanned window.'))
     if re.search(r'scan incomplete|coverage incomplete',source,re.I):
         sections.append('Order coverage is incomplete; check the full report.')
     events=re.findall(r'^• (\d{4}-\d{2}-\d{2}): (.+)$',source,re.M)

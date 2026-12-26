@@ -280,7 +280,7 @@ async def test_telegram_private_only_and_no_guest_reply_cache(db):
     bot.db,bot.ops = db,ops
     bot.config = lambda: {'user_id':'1','chat_id':'2'}
     sent=[]
-    async def send(text,key=None): sent.append(text)
+    async def send(text,key=None): sent.append(text);db.set('delivery:'+key,{'status':'confirmed'})
     bot.send=send
     msg={'update_id':41,'message':{'text':'/guest Jane | 1','from':{'id':1},'chat':{'id':2,'type':'private'}}}
     await bot.handle(msg)

@@ -65,10 +65,23 @@ question with recent messages, chooses read-only tools, checks the results and a
 misspelling, tab, phone, email, item, amount or order number, counts mapped whole
 pizzas, and offers clearly separated nearby dates when a date has no match.
 
+Ready-made reports (`app/reports.py`) cover the everyday questions over any dates:
+
+- "How many tips did we make off large cheese pizzas in November?" Each check's tip is
+  shared among its items by price; the full tips on those checks are given beside it.
+- "What percentage of sales belongs to table 12?" Also by server, channel, hour, lunch or
+  dinner, weekday, week or month, with the share of all sales and of dine-in sales.
+- "What did Morgan sell from 4 until clocking out at 7:24?" Time windows accept minutes.
+- "How many large pizzas on Friday, morning versus night?" Preorders count when they are due.
+
+Anything else goes through a bounded, read-only Toast query language (`app/toast_query.py`).
+`python -m scripts.collect_toast_history` saves past Toast days locally so long date ranges
+answer quickly. The saved copy holds no guest or payment details, and server names are replaced by codes.
+
 **Know what leaves the computer.** Guest names, tab names and order contents are sent
 to your connected AI provider when needed to answer. Guest phone numbers and emails
 are withheld unless you set `share_guest_contacts_with_ai`. Card data, credentials and
-street addresses are never included. Staff names can appear in labor answers. Chat,
+street addresses are never included. Staff names can appear in labor, server and clock-in answers. Chat,
 including coaching chat, is stored readable in the local ignored database and recent
 messages are AI context. Settled order days are cached locally under ignored `data/`.
 

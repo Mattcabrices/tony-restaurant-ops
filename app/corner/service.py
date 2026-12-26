@@ -302,7 +302,7 @@ class CornerService:
         (directory / (day + '.md')).write_text('# Tony\'s Corner — ' + day + '\n\n' +
             '\n\n'.join(f"[{e['created_at']}] {e['kind']}: {e['text']}" for e in entries) + '\n', encoding='utf-8')
 
-    async def scheduled_loop(self, vault, settings, ai=None):
+    async def scheduled_loop(self, vault, settings, ai=None, history=None):
         """Dormant unless the local owner explicitly approves the configured schedule."""
         while not self.stopping.is_set():
             config = self.config()
@@ -324,7 +324,7 @@ class CornerService:
                             today_start = datetime.combine(local.date(), time(), ET).astimezone(timezone.utc).isoformat()
                             already = self.store.rows("SELECT id FROM observations WHERE metric='toast.net_sales' AND day=? AND available_at>=? LIMIT 1", (day.isoformat(), today_start))
                             if not already:
-                                await collect_toast(self.store, vault, day.isoformat(), day.isoformat(), settings()['closeout_hour'], config['channel_mapping'], budget)
+                                await collect_toast(self.store, vault, day.isoformat(), day.isoformat(), settings()['closeout_hour'], config['channel_mapping'], budget, **({'history':history} if history else {}))
                             if config['refresh_nws']:
                                 try:
                                     registry = json.loads((self.workspace / 'sources.json').read_text(encoding='utf-8'))
@@ -335,7 +335,7 @@ class CornerService:
                                     with self.store.connect() as connection:
                                         connection.execute("INSERT OR REPLACE INTO connector_state VALUES(?,?,'unavailable',?)", ('NWS', now(), json.dumps({'error': type(error).__name__, 'fallback': 'Continue internal baselines; prior weather snapshot is stale context only.'})))
                             if config['backfill_start']:
-                                await backfill_toast(self.store, vault, config['backfill_start'], config['backfill_end'], settings()['closeout_hour'], config['channel_mapping'], budget)
+                                await backfill_toast(self.store, vault, config['backfill_start'], config['backfill_end'], settings()['closeout_hour'], config['channel_mapping'], budget, **({'history':history} if history else {}))
                             from .features import import_saved_sources
                             from ..storage import ROOT
                             import_saved_sources(self,ROOT/'app'/'football_calendar.json')

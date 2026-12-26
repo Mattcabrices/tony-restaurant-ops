@@ -1,8 +1,10 @@
 """AI-first answering and cross-POS order search, with synthetic records only."""
 import asyncio
 import json
+import time
 from datetime import date, datetime, timedelta, timezone
 
+import httpx
 import pytest
 pytest.importorskip('msal', reason='Operational Windows dependencies required.')
 
@@ -318,7 +320,7 @@ def test_usage_limit_probe_window(db, vault):
     ai = ChatGPT(vault, db)
     old = (datetime.now(timezone.utc) - timedelta(minutes=31)).isoformat()
     for code, at, due in (('subscription_sharing_usage_limit_exceeded', old, True), ('subscription_sharing_usage_limit_exceeded', datetime.now(timezone.utc).isoformat(), False),
-                          ('subscription_sharing_user_not_eligible', old, False)):
+                          ('subscription_sharing_user_not_eligible', old, True), ('sign_in_required', old, False)):
         db.set('ai_pause_reason', {'code': code, 'at': at})
         assert ai.limit_retry_due() is due
 
@@ -335,6 +337,33 @@ async def test_probe_is_stamped_once_and_background_calls_stay_paused(db, vault)
         ai.allow_limit_probe()
         await ai.response([], [])
     assert error.value.code == 'sign_in_required' and db.get('ai_pause_reason')['at'] > old
+
+
+def signed_in(vault, db, remaining, handler):
+    vault.update(chatgpt_accounts={'sample': {'client_id': 'sample', 'access_token': 'token', 'refresh_token': 'refresh',
+        'scopes': ['chatgpt.tokens.use.direct'], 'expires_at': time.time() + remaining, 'earliest_refresh_at': int(time.time()) + 3600}})
+    db.set('active_account', 'sample')
+    return ChatGPT(vault, db, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+
+@pytest.mark.parametrize('remaining,expected,calls', [(-7200, 'new', 1), (30, 'token', 0)])
+async def test_early_refresh_hint_never_strands_an_expired_token(db, vault, remaining, expected, calls):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={'access_token': 'new', 'refresh_token': 'replacement', 'expires_in': 3600})
+    ai = signed_in(vault, db, remaining, handler)
+    assert await ai.token() == expected and len(seen) == calls
+    await ai.http.aclose()
+
+
+async def test_refused_early_refresh_keeps_sign_in(db, vault):
+    ai = signed_in(vault, db, -1, lambda request: httpx.Response(400, json={'error': 'refresh_too_early'}))
+    with pytest.raises(AIError) as error:
+        await ai.token()
+    assert error.value.status == 400 and ai.selected()['refresh_token'] == 'refresh'
+    await ai.http.aclose()
 
 
 async def test_telegram_sends_ordinary_text_to_the_agent_even_with_an_open_draft(db, vault, lookup, tmp_path):
@@ -486,6 +515,21 @@ async def test_contacts_stay_local_by_default_but_still_match(lookup, monkeypatc
     assert '4045550123' not in json.dumps(await lookup.search(ask(group_by='person'), now=NOW))
 
 
+async def test_preorder_contacts_and_unknown_counts_follow_the_same_rules(lookup, monkeypatch):
+    placed = FRIDAY - timedelta(days=1)
+    lookup.toast.days[placed] = [order('9', placed, [line('Cheese', 4, 'Lrg')], 'Avery', 'Sample', phone='4045550188', promisedDate='2026-11-20T23:00:00.000+0000')]
+    monkeypatch.setattr('app.order_lookup.profile', lambda: {**PROFILE, 'share_guest_contacts_with_ai': False})
+    found = await lookup.search(ask(person='Avery'), now=NOW)
+    assert len(found['preorders_for_these_dates']) == 1 and '4045550188' not in json.dumps(found)
+    ranked = await lookup.search(ask(person='Avery', group_by='person'), now=NOW)
+    assert ranked['preorders_summary']['whole_pizzas'] == 4 and '4045550188' not in json.dumps(ranked)
+
+    def missing():
+        raise FileNotFoundError()
+    monkeypatch.setattr('app.order_lookup.load_mapping', missing)
+    assert (await lookup.search(ask(person='Avery', group_by='person'), now=NOW))['preorders_summary']['whole_pizzas'] is None
+
+
 async def test_missing_menu_mapping_is_unknown_not_zero(lookup, monkeypatch):
     def missing():
         raise FileNotFoundError()
@@ -518,3 +562,206 @@ def test_profile_validates_new_fields(tmp_path, monkeypatch):
         path.write_text(json.dumps(bad), encoding='utf-8')
         with pytest.raises(ValueError):
             module.profile()
+def telegram_bot(db, vault, ops, monkeypatch, *outcomes):
+    """A bot whose sends follow outcomes, polling two waiting questions."""
+    from app.telegram import Telegram
+    vault.update(telegram={'bot_token': 't', 'user_id': '1', 'chat_id': '1', 'enabled': True})
+
+    async def instant(_):
+        return None
+    monkeypatch.setattr('app.telegram.asyncio.sleep', instant)
+    bot, sent, script = Telegram(vault, db, ops), [], list(outcomes)
+    updates = [{'update_id': n, 'message': {'chat': {'type': 'private', 'id': '1'}, 'from': {'id': '1'}, 'text': text}} for n, text in ((1, 'first'), (2, 'second'))]
+
+    async def api(method, payload):
+        if method == 'getUpdates':
+            waiting = [u for u in updates if u['update_id'] >= payload['offset']]
+            bot.closing = not waiting or bot.polls > 40
+            bot.polls += 1
+            return waiting
+        step = script.pop(0) if script else None
+        if step:
+            raise step
+        sent.append(payload['text'])
+        return {'message_id': 1}
+    bot.polls, bot.call = 0, api
+    return bot, sent
+
+
+async def test_reply_that_never_left_is_sent_again_and_the_next_question_is_answered(db, vault, lookup, monkeypatch):
+    from app.telegram import NotDelivered
+    ops, ai = build(db, lookup, say('One.'), say('Two.'))
+    bot, sent = telegram_bot(db, vault, ops, monkeypatch, NotDelivered('no network'))
+    await bot.run()
+    assert sent == ['One.', 'Two.'] and len(ai.requests) == 2 and db.get('telegram_offset') == 3
+
+
+async def test_uncertain_reply_is_not_repeated_and_does_not_block_the_next(db, vault, lookup, monkeypatch):
+    import httpx
+    ops, ai = build(db, lookup, say('One.'), say('Two.'))
+    bot, sent = telegram_bot(db, vault, ops, monkeypatch, httpx.ReadTimeout('?'))
+    await bot.run()
+    assert 'One.' not in sent and 'may not have reached you' in sent[0] and sent[-1] == 'Two.'
+
+
+async def test_a_message_telegram_always_refuses_is_dropped_not_retried_forever(db, vault, lookup, monkeypatch):
+    from app.telegram import NotDelivered
+    ops, ai = build(db, lookup, say('One.'), say('Two.'))
+    bot, sent = telegram_bot(db, vault, ops, monkeypatch, *[NotDelivered('400')] * 4)
+    await bot.run()
+    assert sent == ['Two.'] and len(ai.requests) == 2
+
+
+async def test_failed_command_gets_an_honest_reply_and_moves_on(db, vault, lookup, monkeypatch):
+    from app.providers import ProviderError
+    ops, ai = build(db, lookup, say('Two.'))
+    bot, sent = telegram_bot(db, vault, ops, monkeypatch)
+    real = bot.handle
+
+    async def handle(update):
+        if update['update_id'] == 1:
+            raise ProviderError('Toast network request failed.')
+        await real(update)
+    bot.handle = handle
+    await bot.run()
+    assert 'Toast network request failed' in sent[0] and sent[1] == 'Two.'
+
+
+async def test_one_locked_database_read_does_not_end_the_telegram_worker(db, vault, lookup, monkeypatch):
+    import sqlite3
+    ops, ai = build(db, lookup, say('One.'), say('Two.'))
+    bot, sent = telegram_bot(db, vault, ops, monkeypatch)
+    real, failures = db.set, [sqlite3.OperationalError('database is locked')]
+
+    def flaky(key, value):
+        if key == 'telegram_heartbeat' and failures:
+            raise failures.pop()
+        return real(key, value)
+    monkeypatch.setattr(db, 'set', flaky)
+    await bot.run()
+    assert sent == ['One.', 'Two.']
+
+
+async def test_connection_failure_is_certain_but_a_server_error_is_not(db, vault):
+    import httpx
+    from app.telegram import NotDelivered, Telegram
+    vault.update(telegram={'bot_token': 't', 'user_id': '1', 'chat_id': '1'})
+    bot, step = Telegram(vault, db, None), []
+
+    def reply(request):
+        if isinstance(step[0], Exception):
+            raise step[0]
+        return httpx.Response(step[0], text='<html>')
+    bot.http = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+    for value, certain in ((httpx.ConnectError('x'), True), (400, True), (502, False), (httpx.ReadTimeout('x'), False)):
+        step[:] = [value]
+        with pytest.raises(Exception) as error:
+            await bot.send('hello', str(value))
+        assert isinstance(error.value, NotDelivered) is certain
+        assert db.get('delivery:' + str(value))['status'] == ('not_delivered' if certain else 'uncertain')
+    await bot.http.aclose()
+
+
+async def test_worker_is_restarted_after_an_unexpected_failure():
+    from app.main import supervise
+    runs = []
+
+    async def work():
+        runs.append(1)
+        if len(runs) < 3:
+            raise RuntimeError('boom')
+    await supervise('demo', work, lambda: False, wait=0)
+    assert len(runs) == 3
+
+
+async def test_refused_token_is_refreshed_once_even_when_it_looks_valid(db, vault):
+    import httpx, time
+    record = {'access_token': 'old', 'refresh_token': 'r', 'scopes': ['chatgpt.tokens.use.direct'], 'expires_at': time.time() + 3000, 'earliest_refresh_at': time.time() + 2000}
+    for good in (True, False):
+        vault.update(chatgpt_accounts={'c': dict(record)})
+        db.set('active_account', 'c')
+        refreshes = []
+
+        def reply(request):
+            if request.url.path.endswith('/oauth/token'):
+                refreshes.append(1)
+                return httpx.Response(200, json={'access_token': 'new', 'refresh_token': 'r2', 'expires_in': 3600})
+            if not good or request.headers['authorization'] != 'Bearer new':
+                return httpx.Response(401, json={'error': {'code': 'token_expired'}})
+            if request.url.path.endswith('/models'):
+                return httpx.Response(200, json={'models': [{'slug': 'm', 'visibility': 'list'}]})
+            return httpx.Response(200, text='data: ' + json.dumps({'type': 'response.completed', 'response': {'output': say('ok')}}) + '\n\n')
+        ai = ChatGPT(vault, db, httpx.AsyncClient(transport=httpx.MockTransport(reply)))
+        if good:
+            assert (await ai.response([], []))['output'] == say('ok')
+        else:
+            with pytest.raises(AIError) as error:
+                await ai.response([], [])
+            assert error.value.code == 'token_expired'
+        assert len(refreshes) == 1
+        await ai.http.aclose()
+
+
+async def test_server_fault_is_retried_but_a_limit_is_not(db, lookup, monkeypatch):
+    async def instant(_):
+        return None
+    monkeypatch.setattr('app.agent.asyncio.sleep', instant)
+    ops, ai = build(db, lookup, AIError('http_error', 503), say('ok'))
+    assert (await ops.chat('hi'))['text'] == 'ok'
+    ops, ai = build(db, lookup, AIError('subscription_sharing_usage_limit_exceeded', 429), say('no'))
+    assert not (await ops.chat('hi'))['ai'] and len(ai.requests) == 1
+
+
+async def test_unfinished_order_search_can_be_continued(db, lookup):
+    ops, ai = build(db, lookup, call('find_orders', **ask(person='R')), call('find_orders', **ask(person='R')), say('Done.'))
+    results = [{'complete': False, 'summary': {'orders': 1}}, {'complete': True, 'summary': {'orders': 9}}]
+
+    async def search(args, closeout):
+        return results.pop(0)
+    ops.agent.orders = type('Orders', (), {'search': staticmethod(search)})()
+    await ops.chat('regulars this year')
+    assert '"orders": 9' in ai.requests[2][0][-1]['output']
+
+
+async def test_slow_lookup_still_leaves_time_for_a_real_answer(db, lookup, monkeypatch):
+    monkeypatch.setattr('app.agent.MAX_SECONDS', 3)
+    monkeypatch.setattr('app.agent.FINISH_SECONDS', 2)
+    ops, ai = build(db, lookup, call('find_orders', **ask(person='R')), say('Here is what I have.'))
+
+    async def search(args, closeout):
+        await asyncio.sleep(30)
+    ops.agent.orders = type('Orders', (), {'search': staticmethod(search)})()
+    reply = await ops.chat('regulars this year')
+    assert reply == {'text': 'Here is what I have.', 'ai': True}
+    assert 'ran out of time' in json.dumps(ai.requests[-1][0]) and ai.requests[-1][1] == []
+
+
+async def test_older_messages_are_dated_so_an_old_today_is_not_read_as_today(db, lookup):
+    ops, ai = build(db, lookup, say('ok'))
+    db.message('web', 'assistant', 'Sales today are $5,000.')
+    db.execute("UPDATE messages SET created='2026-12-15T17:00:00+00:00'")
+    await ops.chat('and now?')
+    contents = [m['content'] for m in ai.requests[0][0][1:]]
+    assert '2026-12-15' in contents[0] and contents[1] == 'Sales today are $5,000.' and contents[2].startswith('Now,') and contents[3] == 'and now?'
+
+
+async def test_briefing_text_is_readable_and_ends_lookups(db, lookup):
+    ops, ai = build(db, lookup, call('get_morning_briefing', date=''), say('It was $900.'))
+    db.execute("INSERT INTO briefings(day,mode,text,ai,created) VALUES('2026-12-23','live','Large order $900',1,'2026-12-23T14:00:00Z')")
+    await ops.chat('what was the big order in the briefing')
+    assert '$900' in ai.requests[1][0][-1]['output'] and ai.requests[1][1] == []
+
+
+def test_month_of_daily_rows_no_longer_crowds_out_the_rest_of_the_report():
+    from app.agent import slim_report
+    report = {'daily': [{'date': str(n), 'net_sales': 1, 'hourly': [1.0] * 24, 'hour_labels': ['04:00'] * 24} for n in range(31)], 'today': {'hourly': [1]}, 'stock': ['x']}
+    slim = slim_report(report)
+    assert 'hourly' not in slim['daily'][0] and slim['today']['hourly'] == [1] and 'hourly' in report['daily'][0]
+    assert len(json.dumps(slim)) < 3000
+
+
+def test_an_empty_injected_store_never_opens_the_production_drafts(db):
+    class Empty(dict):
+        pass
+    store = Empty()
+    assert Writeups(db, None, store=store).store is store

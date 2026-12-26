@@ -40,9 +40,13 @@ def test_order_dedupe_future_voided_and_midnight():
               {'guid':'1','checks':[{'amount':10}]}, {'guid':'2','voided':True,'checks':[{'amount':99}]},
               {'guid':'3','promisedDate':'2026-10-14T12:00:00-04:00','checks':[{'amount':300}]}]
     r = sales_summary(orders, date(2026,10,12), now)
-    assert r['net_sales'] == 10 and r['orders'] == 1 and r['voids'] == 1
+    # Oct 12 has closed, so the preorder for Oct 14 is a sale of the day it was ordered.
+    assert r['net_sales'] == 310 and r['orders'] == 2 and r['voids'] == 1
     assert r['hourly'][20] == 10
     assert len(r['upcoming']) == 1
+    # On the open day the same preorder stays aside as upcoming.
+    r = sales_summary(orders, date(2026,10,13), now)
+    assert r['net_sales'] == 10 and r['orders'] == 1 and len(r['upcoming']) == 1
 
 
 def test_labor_breaks_unknown_wages_and_overtime():

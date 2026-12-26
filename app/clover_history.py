@@ -3,7 +3,9 @@ from collections import defaultdict
 from datetime import date, timedelta
 from statistics import median
 
-from .calculations import reporting_week_start
+from .calculations import closed_holiday, named_holidays, reporting_week_start
+from .item_names import closest, matches, pizza_size
+from .restaurant_profile import profile
 from .pmix import product
 
 
@@ -16,8 +18,8 @@ def dates(start, end, max_days=730):
 
 def coverage(db, first, last):
     return db.rows('SELECT day,paid_orders,gross_line_cents,custom_lines,refunded_orders,imported_at '
-                   'FROM clover_days WHERE day>=? AND day<=? ORDER BY day',
-                   (first.isoformat(), last.isoformat()))
+                   'FROM clover_days WHERE day>=? AND day<=? AND day>=(SELECT MIN(day) FROM clover_days WHERE paid_orders>0) ORDER BY day',
+                   (first.isoformat(), last.isoformat()))  # Imported days before the first order are not zero-sales days.
 
 
 def sales_history(db, start, end, group_by='week', start_weekday=2):
@@ -56,9 +58,12 @@ def item_history(db, start, end, query=''):
     rows = db.rows('SELECT item_id,name,SUM(quantity) AS quantity,SUM(gross_line_cents) AS gross_line_cents '
                    'FROM clover_item_days WHERE day>=? AND day<=? GROUP BY item_id,name',
                    (start, end))
-    terms = [term.casefold() for term in query.split() if term]
-    if terms:
-        rows = [row for row in rows if all(term in row['name'].casefold() for term in terms)]
+    suggestions = []
+    if query.strip():
+        named = [row for row in rows if matches(query, row['name'])]
+        if not named:
+            suggestions = closest(query, [row['name'] for row in rows])
+        rows = named
     rows.sort(key=lambda row: (-row['quantity'], row['name'].casefold()))
     recognized = [(row, *product(row['name'])) for row in rows]
     known_pieces = sum(row['quantity'] * size for row, category, size in recognized if category and size)
@@ -77,23 +82,13 @@ def item_history(db, start, end, query=''):
             'complete': len(day_rows) == (last-first).days+1,
             'matching_quantity': sum(row['quantity'] for row in rows),
             'matching_items': len(rows), 'items': output,
+            **({'no_match_similar_names': suggestions, 'note': 'No item matched these words. That is not proof none were sold; try a similar name.'} if query.strip() and not rows else {}),
             'known_wing_or_finger_pieces': known_pieces,
             'unknown_size_wing_or_finger_orders': unknown_size,
             'unlinked_custom_lines': sum(row['custom_lines'] for row in day_rows),
             'limitations': ['Counts represent top-level Clover inventory-linked line items, not package contents or modifiers.',
                             'Custom Item and other unlinked lines cannot be attributed to a menu item; this may undercount requested products.',
                             'Refunded item lines are excluded where flagged. Counts may differ from the Clover dashboard; verify critical decisions there.']}
-
-
-def pizza_size(name):
-    """Shared whole-pizza classification; slices/calzones never enter this count."""
-    parts = name.split()
-    if parts and parts[0].casefold() == 'halloween':
-        parts = parts[1:]
-    size = parts[0] if parts else ''
-    if size == 'Large':
-        size = 'Lrg'
-    return size if size in {'Lrg', 'Med', 'Mini', 'GF'} and 'calzone' not in name.casefold() else None
 
 
 def pizza_history(db, day):
@@ -148,13 +143,13 @@ def annual_holiday_mix(db, month_day, count, today):
             candidate = date(year, month, day)
         except ValueError:
             continue
-        if candidate >= today:
-            continue
+        if candidate >= min(today, date.fromisoformat(profile()['toast_start_date'] or today.isoformat())):
+            continue  # A Toast year must not use up a Clover slot.
         day_text = candidate.isoformat()
         pizzas = pizza_history(db, day_text)
         years.append({'business_date': day_text, 'weekday': candidate.strftime('%A'),
-                      'complete': pizzas['complete'], 'whole_pizzas': pizzas['whole_pizzas'],
-                      'pizza_by_size': pizzas['by_size'], 'slices_separate': pizzas['pizza_slices_separate'],
+                      'complete': pizzas['complete'], 'whole_pizzas': pizzas['whole_pizzas'] if pizzas['complete'] else None,
+                      'pizza_by_size': pizzas['by_size'] if pizzas['complete'] else None, 'slices_separate': pizzas['pizza_slices_separate'],
                       'wings': _portion_category(db, day_text, 'wings'),
                       'fingers': _portion_category(db, day_text, 'fingers'),
                       'unlinked_custom_lines': pizzas['unlinked_custom_lines']})
@@ -166,7 +161,7 @@ def annual_holiday_mix(db, month_day, count, today):
                             'Whole pizzas include Lrg/Large, Med, Mini, and GF items, including Halloween specials; slices are separate.',
                             'Wing/finger pieces are totals only when unknown_size_portions is zero.',
                             'Package contents, modifiers, and unlinked Custom Item lines cannot be classified.',
-                            'Same calendar date can have a different weekday, game schedule, or promotion each year.']}
+                            'Clover years only: for dates since the Toast start use get_operator_sales. Same calendar date can have a different weekday, game schedule, or promotion each year.']}
 
 
 def seasonal_context(db, target):
@@ -199,3 +194,24 @@ def seasonal_context(db, target):
             'relative_to_all_historical_same_weekdays_percent': round((seasonal/baseline-1)*100, 1) if baseline else None,
             'historical_range': [min(row['day'] for row in candidates), max(row['day'] for row in candidates)],
             'limitations': 'Gross-to-net differences and the POS switch prevent direct substitution for the Toast forecast. This is seasonal context, not a causal game uplift.'}
+
+
+def holiday_context(db, target):
+    """How the same holiday sold in earlier Clover years against ordinary same weekdays nearby. None on an ordinary day."""
+    names = [name for name, day in named_holidays(target.year).items() if day == target]
+    if not names:
+        return None
+    years = []
+    for year in range(target.year - 1, target.year - 6, -1):
+        day = named_holidays(year)[names[0]]
+        row = db.rows('SELECT gross_line_cents FROM clover_days WHERE day=? AND paid_orders>0', (day.isoformat(),))
+        nearby = db.rows('SELECT day,gross_line_cents FROM clover_days WHERE day>=? AND day<=? AND day!=? AND paid_orders>0',
+                         ((day - timedelta(days=35)).isoformat(), (day + timedelta(days=35)).isoformat(), day.isoformat()))
+        usual = [r['gross_line_cents'] for r in nearby if date.fromisoformat(r['day']).weekday() == day.weekday()]
+        if row and len(usual) >= 4:
+            years.append({'date': day.isoformat(), 'weekday': day.strftime('%A'), 'gross_line_sales': round(row[0]['gross_line_cents'] / 100, 2),
+                          'percent_of_a_usual_' + day.strftime('%A').lower(): round(100 * row[0]['gross_line_cents'] / median(usual))})
+    closed = closed_holiday(target)
+    return {'holiday': names[0], 'likely_closed': closed, 'earlier_years': years,
+            'say': ("The owner listed this holiday as closed. Say it is normally closed; do not give a sales prediction as if it were open."
+                    if closed else 'The forecast below only knows ordinary weekdays. Say it is a holiday, give the earlier-year percentages as a guide, and call the estimate low confidence. Do not multiply them together as if it were exact.')}

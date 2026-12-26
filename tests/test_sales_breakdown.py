@@ -26,17 +26,17 @@ def test_channels_are_disjoint_and_match_requested_evening_window():
     rows = [order('dine', '16:00', 100, DINE), order('take', '17:00', 30),
             order('online', '20:59', 45, source='Online'), order('late', '21:00', 999),
             order('early', '15:59', 999), order('void', '17:00', 999, voided=True),
-            order('future', '17:00', 999, approvalStatus='FUTURE')]
+            order('future', '17:00', 7, approvalStatus='FUTURE')]
     rows[0]['checks'].append({'amount': 25})
     rows[1]['checks'][0]['payments'] = [{'refund': {'refundAmount': 5}}]
     rows.append(deepcopy(rows[0]))
     result = summarize(rows, OPTIONS, DAY, 16, 21, NOW, 4)
     channels = {r['key']: r for r in result['channels']}
     assert channels['dine_in']['net_sales'] == 125
-    assert channels['regular_takeout']['net_sales'] == 25
+    assert channels['regular_takeout']['net_sales'] == 32  # Includes the preorder: that day has closed.
     assert channels['online_takeout']['net_sales'] == 45
-    assert result['all_channels']['net_sales'] == 195 and result['complete']
-    assert result['all_channels']['orders'] == 3
+    assert result['all_channels']['net_sales'] == 202 and result['complete']
+    assert result['all_channels']['orders'] == 4
     assert 'PRIVATE_GUEST' not in json.dumps(result) and 'guid' not in json.dumps(result)
 
 

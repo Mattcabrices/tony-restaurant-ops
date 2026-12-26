@@ -35,9 +35,9 @@ async def test_amount_search_combines_split_checks_and_excludes_private_data():
             order('minimum', [500]), order('maximum', [900]), order('void', [600], voided=True),
             order('future', [600], approvalStatus='FUTURE')]
     result = await search_orders(Toast(rows), '2026-11-03', '2026-11-03', 500, 900, now=NOW)
-    assert [r['combined_order_total'] for r in result['matches']] == [600, 500, 900]
+    assert [r['combined_order_total'] for r in result['matches']] == [600, 500, 900, 600]  # A closed day includes its preorders.
     assert [r['total'] for r in result['matches'][0]['checks']] == [250, 350]
-    assert result['returned_matches'] == 3 and not result['partial']
+    assert result['returned_matches'] == 4 and not result['partial']
     encoded = json.dumps(result)
     assert all(x not in encoded for x in ('PRIVATE_', 'UNTRUSTED_', 'last4Digits', 'guid', 'customer', 'tabName'))
     assert not allowed_path('app/order_search.py')

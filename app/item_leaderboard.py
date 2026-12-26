@@ -5,7 +5,7 @@ import re
 import json
 
 from .calculations import ET
-from .clover_history import pizza_size
+from .item_names import matches, pizza_size
 from .pmix import product
 from .corner.item_quality import latest_counts
 
@@ -76,7 +76,7 @@ def item_leaderboard(db,query,start='',end='',limit=5,unit='portions',corner=Non
                     if pieces is None:unknown[row['day']]+=qty
                     else:count=qty*pieces
                 else:count=qty
-        elif category=='item' and all(term in name.casefold() for term in query.casefold().split()):count=qty
+        elif category=='item' and matches(query,name):count=qty
         if count is not None:quantities[row['day']]+=count
     for day in unknown:quantities.pop(day,None)
     source={'source':'Clover imported top-level inventory-linked items','unit':'whole_pizzas' if category=='pizza' else 'slices' if category=='slices' else unit,

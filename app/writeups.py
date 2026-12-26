@@ -194,7 +194,7 @@ class EncryptedStore:
 class Writeups:
     def __init__(self,db,ai,directory=None,store=None,renderer=None):
         self.db,self.ai=db,ai
-        self.store=store or EncryptedStore(directory or ROOT/'data'/'writeups')
+        self.store=store if store is not None else EncryptedStore(directory or ROOT/'data'/'writeups')  # An empty store is still a store.
         self.renderer=renderer or self.render
         self.lock=asyncio.Lock()
 
@@ -218,6 +218,16 @@ class Writeups:
                 'failed':bool(state.get('last_failure') or (state.get('notes') and not state.get('fields'))),
                 'awaiting_answers':bool(state.get('questions')),
                 'mode':state.get('mode') or ('fictional' if state.get('notes') and fictional_request(state['notes'][0]) else 'factual')}
+
+    def archive(self,state):
+        """Keep every earlier draft until /writeup clear; returns their keys."""
+        if not state:return []
+        archives=list(state.get('previous_drafts',[]))
+        if state.get('notes') or state.get('fields'):
+            key=secrets.token_hex(16)
+            self.store.put(key,json.dumps({k:v for k,v in state.items() if k!='previous_drafts'}).encode())
+            archives.append(key)
+        return archives
 
     def pause(self,channel):
         state=self.load(channel)
@@ -273,13 +283,7 @@ class Writeups:
             if revision and (not state or not state.get('fields') or not state.get('notes')):
                 return {'text':'No saved coaching draft is available to revise yet. Tell me what happened to start one.','ai':False,'sensitive':True}
             if fresh and state and state.get('notes'):
-                archives=list(state.get('previous_drafts',[]))
-                key=secrets.token_hex(16)
-                previous={k:v for k,v in state.items() if k!='previous_drafts'}
-                self.store.put(key,json.dumps(previous).encode())
-                archives.append(key)
-                for old in archives[:-3]:self.store.delete(old)
-                state={'active':True,'notes':[],'fields':{},'artifacts':state.get('artifacts',[]),'revision':0,'previous_drafts':archives[-3:]}
+                state={'active':True,'notes':[],'fields':{},'artifacts':state.get('artifacts',[]),'revision':0,'previous_drafts':self.archive(state)}
             body=re.sub(r'^/writeup(?:\s+|$)','',text.strip(),flags=re.I) if text.lstrip().lower().startswith('/writeup') else text.strip()
             command='revise' if revision else body.casefold()
             if command=='clear':
@@ -292,10 +296,9 @@ class Writeups:
                 if state:state['active']=False;self.save(channel,state)
                 return {'text':'Coaching draft mode is OFF. Your private draft remains available with /writeup resume or /writeup status.','ai':False,'sensitive':True}
             if command=='new' or (not body and not state):
-                if state:
-                    for key in state.get('artifacts',[]):self.store.delete(key)
-                    for key in state.get('previous_drafts',[]):self.store.delete(key)
-                self.save(channel,{'active':True,'notes':[],'fields':{},'artifacts':[],'revision':0})
+                # A new form never erases the last one: only /writeup clear deletes.
+                self.save(channel,{'active':True,'notes':[],'fields':{},'artifacts':(state or {}).get('artifacts',[]),'revision':0,
+                                   'previous_drafts':self.archive(state)})
                 return {'text':INTRO,'ai':False,'sensitive':True}
             if command in ('','resume','status'):
                 if not state:return {'text':INTRO+'\nStart with /writeup followed by your incident notes.','ai':False,'sensitive':True}
@@ -314,7 +317,7 @@ class Writeups:
                 state['artifacts']=artifacts[-5:];self.save(channel,state)
                 return {'text':'Unsigned coaching draft prepared in your original form. Longer fields may continue on labeled extra pages. Please review facts, dates, proposed checkboxes and missing details. Signatures are blank. Nothing was submitted or emailed.','ai':False,'sensitive':True,'writeup_pdf':artifact}
             if state and not state.get('active') and natural_writeup(body) and not interpreted and not revision:
-                state={'active':True,'notes':[],'fields':{},'artifacts':state.get('artifacts',[]),'revision':0}
+                state={'active':True,'notes':[],'fields':{},'artifacts':state.get('artifacts',[]),'revision':0,'previous_drafts':self.archive(state)}
             state=state or {'active':True,'notes':[],'fields':{},'artifacts':[],'revision':0}
             if command=='retry' and (not state or not state.get('notes')):
                 return {'text':'No saved notes are available to retry. Tell me what you want drafted.','ai':False,'sensitive':True}
@@ -330,7 +333,8 @@ class Writeups:
                 mode=state.get('mode') or ('fictional' if notes and fictional_request(notes[0]) else 'factual')
             if state.get('fields') and state.get('mode','factual')=='factual' and mode_hint=='fictional' and not fresh:
                 return {'text':'Your factual draft is preserved. Ask for a separate new fictional draft so joke material does not mix into a real record.','ai':False,'sensitive':True}
-            if state.get('fields') and mode=='factual' and fictional_request(note):
+            # When the AI has read the note and says it is factual, "fake name tag" is just a fact.
+            if state.get('fields') and mode=='factual' and mode_hint!='factual' and fictional_request(note):
                 return {'text':'Your existing factual draft is preserved. Start /writeup new for a separate fictional sample, so joke material does not mix into a real record.','ai':False,'sensitive':True}
             if len(notes)>12 or len('\n'.join(notes))>12000:
                 return {'text':'This draft reached its 12-message/12,000-character note limit. Review or download it, then start /writeup new for another document.','ai':False,'sensitive':True}
